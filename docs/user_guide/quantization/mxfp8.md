@@ -279,10 +279,10 @@ omni = Omni(model="<autoround-mxfp8-model>")
 ## MiniMax H3 offline MX checkpoints
 
 On Ascend A5 (`Ascend950*`), MiniMax H3 can override component weight sources
-with ModelSlim MXFP8 (`W8A8_MXFP8`) and MXFP4 (`W4A4_MXFP4` or
-`W4A4_MXFP4_DUALSCALE`) checkpoints while keeping `model` pointed at the
-original H3 partition for architecture config, tokenizer, text encoder, and
-trusted VAE modeling code.
+with ModelSlim MXFP8 (`W8A8_MXFP8`), W4A8 MXFP4 (`W4A8_MXFP` / `W4A8_MXFP4`),
+and W4A4 MXFP4 (`W4A4_MXFP4` or `W4A4_MXFP4_DUALSCALE`) checkpoints while keeping
+`model` pointed at the original H3 partition for architecture config, tokenizer
+and processor, non-overridden components, and trusted VAE modeling code.
 
 ```python
 omni = Omni(
@@ -295,6 +295,7 @@ omni = Omni(
                 "transformer": "/path/to/mx/transformer",
                 "video_vae": "/path/to/mx/video_vae",
                 "audio_vae": "/path/to/mx/audio_vae",
+                "text_encoder": "/path/to/mx/text_encoder",
             },
             "execution_mode": "native_mx",
         },
@@ -303,14 +304,17 @@ omni = Omni(
 ```
 
 - Pass `path` for a single transformer directory or `components` to override
-  any subset of `transformer`, `video_vae`, and `audio_vae`.
-- Keep `quantization_config=None` when overriding `transformer`. `execution_mode`
-  defaults to `native_auto` (resolving to `native_mx` on Ascend A5); use
-  `execution_mode="dequantize"` for CPU floating-point weight reconstruction
-  without native MX kernels.
+  any subset of `transformer`, `video_vae`, `audio_vae`, and `text_encoder`.
+- Keep `quantization_config=None` when overriding `transformer` or
+  `text_encoder`. `execution_mode` defaults to `native_auto` (resolving to
+  `native_mx` on Ascend A5); use `execution_mode="dequantize"` for CPU
+  floating-point weight reconstruction without native MX kernels.
 - Delivery metadata selects per-layer precision (`W8A8_MXFP8` -> W8A8,
-  `W4A4_MXFP4` / `W4A4_MXFP4_DUALSCALE` -> W4A4, `FLOAT` unchanged). All
-  constituents of a fused QKV projection must share a scheme.
+  `W4A8_MXFP` / `W4A8_MXFP4` -> W4A8 with MXFP4 weights, dynamic MXFP8
+  activations, and optional `mul_scale`, `W4A4_MXFP4` / `W4A4_MXFP4_DUALSCALE`
+  -> W4A4, `FLOAT` unchanged). All constituents of a fused `qkv_proj` or
+  `gate_up_proj` projection must share a scheme, and `text_encoder` overrides
+  target only the retained 50 Qwen3-VL decoder layers.
 - At load time, all delivery scales (including optional FP32 dual scales) are
   applied before encoding weights once into native single-scale MX groups of
   32 for `npu_dynamic_mx_quant` and `npu_quant_matmul`.
