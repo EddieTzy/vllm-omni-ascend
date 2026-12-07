@@ -322,7 +322,7 @@ def test_auto_graph_resolves_real_samples_once_before_capture(monkeypatch):
     from vllm_omni.diffusion.cuda_graph import GraphedForward
 
     policy = SimpleNamespace(component_key="layout", generation=0)
-    policy.resolve_pending = Mock(side_effect=lambda key: setattr(policy, "generation", 1))
+    policy.resolve_pending = Mock(side_effect=lambda: setattr(policy, "generation", 1))
 
     class Pipeline:
         transformer = SimpleNamespace(_ulysses_head_policy=policy)
@@ -341,7 +341,7 @@ def test_auto_graph_resolves_real_samples_once_before_capture(monkeypatch):
     policy.resolve_pending.assert_not_called()
     assert [runner(x=2) for _ in range(3)] == [3, 3, 3]
     assert module.call_count == runner.eager_calls == 2
-    policy.resolve_pending.assert_called_once_with("layout")
+    policy.resolve_pending.assert_called_once_with()
     assert all(call.kwargs["variant"] == (None, 1) for call in replay.call_args_list)
 
 

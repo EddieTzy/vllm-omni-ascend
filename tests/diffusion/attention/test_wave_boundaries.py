@@ -29,6 +29,7 @@ def test_concurrent_boundaries_include_both_sides_of_a_fractional_wave():
     # No model name, resolution table or even-head restriction.
     assert (3, 6, 3) in wave_partitions(12, 48, 132, concurrent=True)
     assert wave_partitions(8, 8, 132, concurrent=True) == ()
+    assert (12, 4, 12) in wave_partitions(28, 12, 132, concurrent=True)
 
 
 def test_fractional_boundary_preserves_odd_widths():

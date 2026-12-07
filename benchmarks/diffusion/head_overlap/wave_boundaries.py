@@ -39,7 +39,7 @@ def wave_partitions(heads: int, query_tiles: int, slots: int, *, concurrent=Fals
     if concurrent:
         # The first head count above one full wave can share its partial last
         # wave with another kernel. Serial wave rounding alone misses it.
-        edge = max(1, -(-slots // query_tiles))
+        edge = slots // query_tiles + 1
         if 2 * edge < heads:
             result.extend(((edge, heads - edge), (edge, heads - 2 * edge, edge)))
     return tuple(dict.fromkeys(result))

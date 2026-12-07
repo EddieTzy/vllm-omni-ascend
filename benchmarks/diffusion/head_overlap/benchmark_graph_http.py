@@ -139,11 +139,11 @@ def main():
     options["ulysses-overlap-chunks"] = MODES[mode]
     if mode in FROZEN_MODES and args.cost_profile is None:
         parser.error("Frozen/common comparisons require --cost-profile")
-    if args.cost_profile is not None:
+    if mode in FROZEN_MODES:
         if not args.cost_profile.is_file():
             parser.error("The frozen cost profile must already exist")
         os.environ["HEAD_OVERLAP_CALIBRATION"] = str(args.cost_profile.resolve())
-        os.environ["HEAD_OVERLAP_EXPERIMENT"] = FROZEN_MODES.get(mode, "single")
+        os.environ["HEAD_OVERLAP_EXPERIMENT"] = FROZEN_MODES[mode]
         options["worker-extension-cls"] = "benchmarks.diffusion.head_overlap.frozen_worker.FrozenWorker"
     options["enforce-eager"] = execution == "eager"
     if execution == "graph":
@@ -182,7 +182,9 @@ def main():
         argv=argv,
         visible_devices=os.environ["CUDA_VISIBLE_DEVICES"],
         reference_sha256=reference_sha256,
-        cost_profile_sha256=hashlib.sha256(args.cost_profile.read_bytes()).hexdigest() if args.cost_profile else None,
+        cost_profile_sha256=hashlib.sha256(args.cost_profile.read_bytes()).hexdigest()
+        if mode in FROZEN_MODES
+        else None,
         request_files=[str(path) for path in args.request],
         warmup=5,
         measured=10,

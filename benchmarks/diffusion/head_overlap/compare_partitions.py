@@ -5,6 +5,7 @@
 import argparse
 import json
 import statistics
+from copy import copy
 from dataclasses import replace
 from functools import partial
 from importlib.metadata import version
@@ -149,13 +150,14 @@ def worker(rank, output, owned, profile_path=None, packed_layout=False):
                 native = UlyssesParallelAttention(group, 2, 1, False, ulysses_a2a_permute=True)
                 policy = hp.HeadPolicy(group.cpu_group, 132)
                 options = candidates(h, rows * 2, 132)
-                constructed = wave_partitions(h, -(-rows * 2 // 128), 132)
                 cost = profile
                 if profile is not None and "profiles" in profile:
                     family = [p for p in profile["profiles"] if p["kind"] == ("packed" if packed_layout else "dense")]
                     cost = next(
                         (p for p in family if p["domain"]["q_min"] <= rows * 2 <= p["domain"]["q_max"]), family[0]
                     )
+                concurrent = cost is not None and "concurrent_attention" in cost
+                constructed = wave_partitions(h, -(-rows * 2 // 128), 132, concurrent=concurrent)
                 prediction = select(cost, rows * 2, prefix, h, owned=owned, identity=identity) if cost else None
                 if prediction is not None:
                     peers = [None, None]
@@ -189,6 +191,19 @@ def worker(rank, output, owned, profile_path=None, packed_layout=False):
                 for plan in plans:
                     plan.handle, plan.peer_base = policy.workspace.handle, policy.workspace.peer_base
                     plan.bind_flags()
+                plans = list(plans)
+                schedules = [False] * len(plans)
+                if concurrent:
+                    for serial_plan in tuple(plans):
+                        if 1 < len(serial_plan.widths) <= 3:
+                            plan = copy(serial_plan)
+                            plan.prepare_concurrent_attention(policy.workspace)
+                            plans.append(plan)
+                            schedules.append(True)
+                arms = [
+                    (None, False),
+                    *[(plan.widths, schedule) for plan, schedule in zip(plans, schedules, strict=True)],
+                ]
                 impl = FlashAttentionImpl(num_heads=h, head_size=dim, softmax_scale=dim**-0.5, causal=False)
 
                 def kernel(a, b, c):
@@ -216,7 +231,7 @@ def worker(rank, output, owned, profile_path=None, packed_layout=False):
                 eager = timings(functions, group, False)
                 selection = None
                 if prediction is not None:
-                    index = [None, *parts].index(prediction["widths"])
+                    index = arms.index((prediction["widths"], prediction["concurrent"]))
                     selected = graph[index]["mean_us"]
                     selection = dict(
                         **prediction,
@@ -233,8 +248,8 @@ def worker(rank, output, owned, profile_path=None, packed_layout=False):
                     heads=heads,
                     packing=packing,
                     modes=[
-                        dict(widths=widths, exact=bit, graph=g, eager=e)
-                        for widths, bit, g, e in zip([None, *parts], exact, graph, eager, strict=True)
+                        dict(widths=widths, concurrent=schedule, exact=bit, graph=g, eager=e)
+                        for (widths, schedule), bit, g, e in zip(arms, exact, graph, eager, strict=True)
                     ],
                 )
                 results.append(result)
