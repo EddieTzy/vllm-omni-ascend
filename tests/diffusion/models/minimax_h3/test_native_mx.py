@@ -97,3 +97,147 @@ def test_native_kernel_guards_and_target_validation(monkeypatch):
     ovf = torch.full((2, 32), float(torch.finfo(torch.float32).max))
     with pytest.raises(ValueError, match="remain finite after BF16 staging"):
         native_mx.quantize_mx_weight(ovf, 8, SimpleNamespace(type="npu"))
+    vae_m = nn.Module()
+    vae_m.proj = nn.Linear(32, 2, bias=False)
+    vae_m.proj.weight.data.copy_(ovf)
+    with pytest.raises(ValueError, match=r"proj: native MX weight must remain finite after BF16 staging"):
+        native_mx.install_native_mx_vae(vae_m, _cp({"proj.weight": "W8A8_MXFP8"}), SimpleNamespace(type="npu"))
+
+
+@pytest.fixture
+def fake_native_gemm(monkeypatch):
+    monkeypatch.setitem(globals(), "_linear_with_module_dtype", _linear_with_module_dtype)
+    dense_weights, calls = {}, []
+
+    def quantize(weight, bits, _device):
+        padded_k = (weight.shape[1] + 63) // 64 * 64
+        width = padded_k // 2 if bits == 4 else padded_k
+        packed = torch.arange(weight.shape[0] * width).to(torch.uint8).reshape(weight.shape[0], width)
+        dense_weights[packed.data_ptr()] = weight.detach().clone()
+        return packed, torch.full((weight.shape[0], padded_k // 64, 2), 127, dtype=torch.uint8)
+
+    def gemm(x, weight, scale, bits, bias):
+        assert x.dtype in (torch.float16, torch.bfloat16, torch.float32) and weight.dtype == scale.dtype == torch.uint8
+        calls.append((x.detach().clone(), bits, bias))
+        return nn.functional.linear(
+            x, dense_weights[weight.data_ptr()].to(x.dtype), None if bias is None else bias.to(x.dtype)
+        )
+
+    monkeypatch.setattr(native_mx, "quantize_mx_weight", quantize)
+    monkeypatch.setattr(native_mx, "native_mx_linear", gemm)
+    return calls
+
+
+def _linear_with_module_dtype(linear, tensor, out_dtype=None):
+    output = linear(tensor.to(getattr(getattr(linear, "weight", None), "dtype", tensor.dtype)))
+    return output if out_dtype is None else output.to(out_dtype)
+
+
+class _VideoDtypeBoundary(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.x_embedder, self.norm, self.proj_out = nn.Linear(5, 8), nn.LayerNorm(8), nn.Linear(8, 5)
+
+    def forward(self, x):
+        return _linear_with_module_dtype(
+            self.proj_out, self.norm(_linear_with_module_dtype(self.x_embedder, x, x.dtype)), x.dtype
+        )
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.no_grad()
+def test_video_vae_dtype_boundary_and_byte_persistence(monkeypatch, fake_native_gemm, bits, dtype):
+    monkeypatch.setitem(globals(), "_linear_with_module_dtype", _linear_with_module_dtype)
+    torch.manual_seed(7)
+    model = _VideoDtypeBoundary().to(dtype=dtype)
+    x = torch.tensor([[[-1.75, -0.5, 0.25, 0.75, 1.5]]], dtype=dtype)
+    expected = model(x)
+    scheme = "W4A4_MXFP4_DUALSCALE" if bits == 4 else "W8A8_MXFP8"
+    assert (
+        native_mx.install_native_mx_vae(
+            model, _cp({"x_embedder.weight": scheme, "proj_out.weight": scheme}), torch.device("cpu")
+        )
+        == 2
+    )
+    w0, s0 = model.x_embedder.weight.clone(), model.x_embedder.weight_scale.clone()
+    model.to(dtype=torch.float32).to(dtype=dtype)
+    assert model.x_embedder.weight.dtype == model.x_embedder.weight_scale.dtype == torch.uint8
+    torch.testing.assert_close(model.x_embedder.weight, w0, rtol=0, atol=0)
+    torch.testing.assert_close(model.x_embedder.weight_scale, s0, rtol=0, atol=0)
+    actual = model(x)
+    assert len(fake_native_gemm) == 2 and actual.dtype == dtype
+    torch.testing.assert_close(fake_native_gemm[0][0], x, rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected)
+    helper = _linear_with_module_dtype
+    native_mx._install_native_mx_vae_callers(model)
+    assert _linear_with_module_dtype is helper
+
+
+@torch.no_grad()
+def test_video_dtype_adapter_delegates_and_casts_output(fake_native_gemm):
+    calls = []
+    adapter = native_mx._with_native_mx_activation_dtype(lambda *a: calls.append(a) or torch.tensor([123.0]))
+    plain, tensor = nn.Linear(2, 3), torch.ones(1, 2)
+    assert adapter(plain, tensor, torch.float64).item() == 123.0 and calls == [(plain, tensor, torch.float64)]
+    linear = native_mx.NativeMXLinear(nn.Linear(5, 3), 8, torch.device("cpu"))
+    x = torch.tensor([[-1.75, -0.5, 0.25, 0.75, 1.5]], dtype=torch.float32)
+    expected = linear(x).half()
+    fake_native_gemm.clear()
+    actual = native_mx._with_native_mx_activation_dtype(_linear_with_module_dtype)(linear, x, torch.float16)
+    torch.testing.assert_close(fake_native_gemm[0][0], x, rtol=0, atol=0)
+    assert actual.dtype == torch.float16
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+class _AudioCausalAttention(nn.Module):
+    def __init__(self, in_dim, out_dim, num_heads):
+        super().__init__()
+        self.in_dim, self.out_dim, self.num_heads = in_dim, out_dim, num_heads
+        w = max(in_dim, out_dim)
+        self.head_dim, self.qkv, self.proj = (
+            w // num_heads,
+            nn.Linear(in_dim, w * 3, bias=False),
+            nn.Linear(out_dim, out_dim),
+        )
+        self.q_bias, self.v_bias = nn.Parameter(torch.randn(w)), nn.Parameter(torch.randn(w))
+        self.register_buffer("zero_k_bias", torch.zeros(w))
+
+    def forward(self, x):
+        b, s, _ = x.shape
+        qkv = nn.functional.linear(x, self.qkv.weight, torch.cat((self.q_bias, self.zero_k_bias, self.v_bias)))
+        q, k, v = qkv.reshape(b, s, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+        x = nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+        if self.in_dim > self.out_dim:
+            x = torch.mean(x, dim=1)
+            x = (
+                nn.functional.adaptive_avg_pool1d(x, self.out_dim)
+                if self.in_dim // self.num_heads != self.out_dim
+                else x
+            )
+        else:
+            x = x.transpose(1, 2).reshape(b, s, -1)
+        return self.proj(x)
+
+
+@pytest.mark.parametrize("dims", [(8, 4, 2), (8, 2, 2), (4, 8, 2), (4, 4, 2)])
+@pytest.mark.parametrize("bits", [4, 8])
+@torch.no_grad()
+def test_audio_vae_qkv_and_contract_guard(fake_native_gemm, dims, bits):
+    torch.manual_seed(19)
+    model, x = _AudioCausalAttention(*dims), torch.randn(2, 5, dims[0])
+    expected = model(x)
+    scheme = "W4A4_MXFP4_DUALSCALE" if bits == 4 else "W8A8_MXFP8"
+    assert (
+        native_mx.install_native_mx_vae(model, _cp({"qkv.weight": scheme, "proj.weight": scheme}), torch.device("cpu"))
+        == 2
+    )
+    actual = model(x)
+    assert len(fake_native_gemm) == 2 and fake_native_gemm[0][2] is None and actual.shape == (2, 5, dims[1])
+    torch.testing.assert_close(fake_native_gemm[0][0], x, rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    if dims == (4, 8, 2) and bits == 8:
+        bad = _AudioCausalAttention(4, 8, 2)
+        bad.qkv.bias = nn.Parameter(torch.ones(24))
+        with pytest.raises(ValueError, match="bias-free QKV"):
+            native_mx.install_native_mx_vae(bad, _cp({"qkv.weight": "W8A8_MXFP8"}), torch.device("cpu"))
