@@ -157,6 +157,44 @@ This prevents a model from interpreting serialized weights with an online
 loader or silently applying the wrong method to one transformer in a
 multi-transformer pipeline.
 
+MiniMax H3's `additional_config.offline_quantization` overrides component weight
+sources while preserving the original model snapshot's architecture and
+non-overridden components. Its streaming reader validates the ModelSlim MX
+scheme (`W8A8_MXFP8`, `W4A8_MXFP`, `W4A8_MXFP4`, `W4A4_MXFP4`, or
+`W4A4_MXFP4_DUALSCALE`), tensor dtype, shape, shard index, and required scales
+before loading.
+
+H3 accepts mixed MXFP8 and single-scale or dual-scale MXFP4 deliveries through
+an explicit `execution_mode="dequantize"` compatibility path, which reconstructs
+floating weights using all serialized scale levels without native MX compute.
+The `execution_mode="native_mx"` adapter instead re-encodes reconstructed MXFP8
+or W4A4 MXFP4 weights once at load time on Ascend A5 (`Ascend950*`) and loads
+native single-scale `W4A8_MXFP` weights directly, preserving delivery bit
+widths: MXFP8 uses W8A8 (`group_sizes=[1, 1, 32]`), `W4A8_MXFP` / `W4A8_MXFP4`
+uses native W4A8 (`npu_dynamic_mx_quant` MXFP8 activations with
+`npu_quant_matmul` `group_sizes=[0, 0, 32]` and optional per-channel
+`mul_scale`), and MXFP4 uses native single-scale W4A4. For `text_encoder`,
+`H3TextEncoderNativeMXConfig` targets only the retained 50 Qwen3-VL decoder
+layers and requires fused `qkv_proj` and `gate_up_proj` constituents to share one
+delivery scheme. Runtime activation quantization and GEMM use Ascend MX
+operators without a floating GEMM fallback. Plain uint8 weight/scale parameters
+preserve their bytes through DLO; packed FP4 does not use the incompatible
+dual-level/NZ representation.
+Before native dispatch, FP4 weight views with nonzero storage offsets are
+copied into a zero-offset buffer, bounded to one output chunk. DLO buffers
+and wide AdaLN slices can otherwise expose incorrect packed-FP4 addressing;
+contiguity alone does not establish a zero storage offset.
+Native Linear inputs and outputs remain FP16, BF16, or FP32. Checkpoint VAE
+dtype helpers must not cast activations to the packed weight's uint8 dtype;
+the adapter dispatches native layers without that cast and rejects integer
+activations. Audio encoder attention routes QKV through the native module,
+then adds the checkpoint's separate Q/K/V biases once before floating attention.
+Custom component readers bypass direct checkpoint mmap; HSDP and host weight
+runtime are rejected for these overrides. VAE state replacement happens before
+inference patches are installed. See the
+[MXFP8 guide](../../user_guide/quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints)
+for the supported checkpoint contract and limitations.
+
 ## Model and layer integration
 
 Diffusion model constructors receive the resolved configuration and pass it to
