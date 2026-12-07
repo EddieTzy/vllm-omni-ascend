@@ -21,7 +21,6 @@ from vllm_omni.diffusion.cuda_graph import kwargs_signature
 
 from ..ulysses_ce_overlap import CEOverlapUlysses, PreparationError, prepare_local
 from .head_candidates import candidates, eligible
-from .partition import HeadPartition
 
 
 def canonical_strides(value):
@@ -58,8 +57,27 @@ def layout_family(signature):
     )
 
 
-def choose(samples, *, minimum=6, absolute_margin_us=5.0):
-    """Use position-paired observations and an explicit noise margin."""
+# Six complete native/candidate rotations, using only real layer calls.
+# Whole rotations stay within a component when its layer count permits it.
+# Native lead calls build launch lead; weak evidence retains native attention.
+# Three samples force unanimity at the 80% guard and let one cold/contended
+# native call dominate the paired MAD. Six admit one outlier without lowering
+# the paired-noise or positive-pair guards. No extra forward is executed.
+_ROTATIONS = 6
+_MAX_LAYOUTS = 16
+# Absolute floor below which a paired difference counts as launch noise.
+# Carried over from the original prototype estimate; not yet measured on the
+# target cards. Every candidate decision is therefore provisional until the
+# two-card matrix in the benchmark README confirms or replaces this value.
+_MIN_GAIN_US = 5.0
+
+
+def choose(samples, *, minimum=_ROTATIONS):
+    """Use position-paired observations and an explicit noise margin.
+
+    ``minimum`` exists so short-batch behaviour stays testable; production
+    callers always use the default complete rotation count.
+    """
     baseline = samples[0]
     if len(baseline) < minimum:
         return 0
@@ -74,7 +92,7 @@ def choose(samples, *, minimum=6, absolute_margin_us=5.0):
         # A percentage of the compute-dominated core rejects useful video
         # overlap even when it hides half the communication. Use measured
         # paired noise and a launch-scale absolute floor instead.
-        margin = max(absolute_margin_us, 2 * mad)
+        margin = max(_MIN_GAIN_US, 2 * mad)
         if gain > margin and gain > saving and sum(d > 0 for d in differences) >= math.ceil(0.8 * count):
             best, saving = index, gain
     return best
@@ -95,27 +113,27 @@ def sample_choice(index, count, *, reverse=False):
     return 0 if position % 2 == (cycle % 2) ^ reverse else choice
 
 
-def choose_pairs(samples, *, minimum=6, allowed=None):
+def choose_pairs(samples, *, allowed=None):
     """Compare each partition with its own adjacent native observations."""
     best, saving = 0, 0.0
     for index, (native, candidate) in enumerate(samples, 1):
         if allowed is not None and not allowed[index - 1]:
             continue
-        if choose([native, candidate], minimum=minimum):
+        if choose([native, candidate]):
             gain = statistics.median(a - b for a, b in zip(native, candidate))
             if gain > saving:
                 best, saving = index, gain
     return best
 
 
-def promising_pair(samples, *, minimum=6, allowed=None):
+def promising_pair(samples, *, allowed=None):
     """Nominate one noisy candidate for a bounded second batch, never commit it."""
-    best, saving = 0, 5.0
+    best, saving = 0, _MIN_GAIN_US
     for index, (native, candidate) in enumerate(samples, 1):
         if allowed is not None and not allowed[index - 1]:
             continue
         differences = [a - b for a, b in zip(native, candidate)]
-        if len(differences) < minimum:
+        if len(differences) < _ROTATIONS:
             continue
         gain = statistics.median(differences)
         if gain > saving and sum(value > 0 for value in differences) >= math.ceil(0.8 * len(differences)):
@@ -145,20 +163,24 @@ def submission_gains(samples, host_samples, window):
     ]
 
 
-# Six complete native/candidate rotations, using only real layer calls.
-# Whole rotations stay within a component when its layer count permits it.
-# Native lead calls build launch lead; weak evidence retains native attention.
-# Three samples force unanimity at the 80% guard and let one cold/contended
-# native call dominate the paired MAD. Six admit one outlier without lowering
-# the paired-noise or positive-pair guards. No extra forward is executed.
-_ROTATIONS = 6
-_MAX_LAYOUTS = 16
+# Two minimum-wave pairs and two wave-efficient three-group partitions are
+# generated. One component forward only has spare layers for a bounded number
+# of complete trials; see candidate_limit().
+_MAX_CANDIDATES = 4
 
 
 def candidate_limit(layers):
-    # Prefer enough spare native calls for one whole cycle of launch lead.
-    # Rare layouts still make progress across their natural later visits.
-    return max(1, min(4, layers // (2 * (_ROTATIONS + 1))))
+    """Candidates one component forward can evaluate with complete rotations.
+
+    Each candidate spends one native control plus one candidate call per
+    rotation, and a whole cycle of native launch lead is kept on top, so a
+    trial needs ``2 * (_ROTATIONS + 1)`` layers. A 32-layer component therefore
+    trials two of the up-to-four generated candidates per forward; the rest are
+    dropped rather than carried into another request, because a partial trial
+    that cannot finish inside one request commits native anyway. The number
+    actually tried is logged with the prepared plans.
+    """
+    return max(1, min(_MAX_CANDIDATES, layers // (2 * (_ROTATIONS + 1))))
 
 
 logger = init_logger(__name__)
@@ -202,7 +224,6 @@ class Trial:
     widths: tuple
     signature: tuple = ()
     alternatives: tuple = ()
-    concurrent: bool = False
     example: tuple = ()
     observations: dict = field(default_factory=dict)
     host_samples: dict = field(default_factory=dict)
@@ -222,16 +243,11 @@ class Trial:
 class HeadPolicy:
     """Owned by one DiT component and shared by its eligible Ulysses layers."""
 
-    requires_samples = True
-
-    def __init__(self, group, sms, sample_group=None, *, selector=None):
+    def __init__(self, group, sms, sample_group=None):
         _OWNERS.add(self)
         self.group = group
         self.sample_group = sample_group if sample_group is not None else group
         self.sms = sms
-        # An offline selector consumes the same validated CPU signature and
-        # returns one final partition (or none), without real-layer trials.
-        self.selector = selector
         self.layouts = {}
         self.pending = set()
         self.component_layouts = {}
@@ -245,7 +261,6 @@ class HeadPolicy:
         self.slots = {}
         self.sample_window = None
         self.step = 0
-        self.request_scoped = True
         self.workspace = None
         self.layer_group = None  # Validated layer names/structure, never a choice or samples.
         self.probe_name = None
@@ -339,10 +354,7 @@ class HeadPolicy:
 
     def _make_room(self):
         """Recycle completed request-scoped layouts using only agreed policy state."""
-        # Graph policies retain their existing fixed resource lifetime. Never
-        # base an eviction on a rank-local capture result or event readiness.
-        if not self.request_scoped:
-            return
+        # Never base an eviction on a rank-local capture result or event readiness.
         if len(self.component_layouts) < _MAX_LAYOUTS and len(self.layouts) < _MAX_LAYOUTS:
             return
         if self.invalidate_graphs is not None:
@@ -439,7 +451,7 @@ class HeadPolicy:
         if signature is not None and actual_family == family:
             trial = self.layouts.get(signature) or self.discovered[signature]
             if trial.selected is not False:
-                proposal = signature, trial.widths, trial.alternatives, trial.concurrent, names
+                proposal = signature, trial.widths, trial.alternatives, names
         peers = [None] * dist.get_world_size(self.group)
         dist.all_gather_object(peers, proposal, group=self.group)
         if signature is None or proposal is None or any(peer != proposal for peer in peers):
@@ -528,18 +540,11 @@ class HeadPolicy:
                 heads = q.shape[2] // world
                 # Independent prefix queries keep all heads; only image-query
                 # tiles participate in the head-split efficiency estimate.
-                choices = (
-                    self.selector(signature)
-                    if self.selector is not None
-                    else candidates(heads, q.shape[1] * world, self.sms)
-                )
-                if self.selector is None and self.layer_group is not None:
+                choices = candidates(heads, q.shape[1] * world, self.sms)
+                if self.layer_group is not None:
                     choices = choices[: candidate_limit(len(self.layer_group[1]))]
-                concurrent = isinstance(choices, HeadPartition) and choices.concurrent
-                if isinstance(choices, HeadPartition):
-                    choices = (choices.widths,)
                 trial = self.discovered[signature] = Trial(
-                    choices[0] if choices else (heads,), signature, alternatives=choices[1:], concurrent=concurrent
+                    choices[0] if choices else (heads,), signature, alternatives=choices[1:]
                 )
                 if not choices:
                     trial.selected = False
@@ -622,7 +627,6 @@ class HeadPolicy:
                     key,
                     trials[key].widths,
                     trials[key].alternatives,
-                    trials[key].concurrent,
                     trials[key].selected is not False,
                 )
                 for name, key in order
@@ -682,17 +686,6 @@ class HeadPolicy:
             plan.bind_flags()
         trial.plans = tuple(plans)
         trial.plan = plans[0]
-        if self.selector is not None:
-            trial.selected = True
-            trial.plans = ()
-            self.generation += 1
-            logger.info(
-                "Ulysses frozen partition: Q=%s heads=%s concurrent=%s sampling_events=0",
-                key[1][0][0],
-                trial.widths,
-                trial.concurrent,
-            )
-            return
         logger.info(
             "Ulysses head preparation: Q=%s candidates=%s prepare_agree_connect_ms=%.3f workspace_mib=%.3f",
             key[1][0][0],
@@ -780,16 +773,10 @@ class HeadPolicy:
                 raise
             except Exception as exc:
                 raise PreparationError(f"Could not compile local Ulysses staging: {exc}") from exc
-            if trial.concurrent:
-                plan.prepare_concurrent_attention(pool)
-        timers = (
-            []
-            if self.selector is not None
-            else [
-                (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
-                for _ in range(_ROTATIONS * 2 * len(plans))
-            ]
-        )
+        timers = [
+            (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+            for _ in range(_ROTATIONS * 2 * len(plans))
+        ]
         for event in (*pool.ev_attn, *pool.ev_in_done.values(), *pool.ev_out_done.values(), pool.ev_inputs):
             event.record()
         for start, end in timers:
@@ -888,7 +875,7 @@ class HeadPolicy:
                         host_pair[1].append(b if first == 0 else a)
             valid = len(samples[0][0])
             gains = submission_gains(samples, host_samples, report[-3:]) if valid == _ROTATIONS else [-math.inf] * count
-            allowed = [gain > 5.0 for gain in gains]
+            allowed = [gain > _MIN_GAIN_US for gain in gains]
             trial.valid_rotations = valid + (_ROTATIONS if trial.confirmation is not None else 0)
             if trial.confirmation is not None and valid == _ROTATIONS:
                 # Both batches compare the same geometry to its own adjacent
@@ -902,7 +889,7 @@ class HeadPolicy:
                         [(a + b) / 2 for a, b in zip(previous_candidate, current_candidate, strict=True)],
                     )
                 ]
-            best = choose_pairs(samples, minimum=_ROTATIONS, allowed=allowed)
+            best = choose_pairs(samples, allowed=allowed)
             if valid < _ROTATIONS and trial.retries < 1:
                 trial.retries += 1
                 trial.work = trial.report = None
@@ -913,7 +900,7 @@ class HeadPolicy:
             if (
                 not best
                 and trial.confirmation is None
-                and (nominee := promising_pair(samples, minimum=_ROTATIONS, allowed=allowed))
+                and (nominee := promising_pair(samples, allowed=allowed))
             ):
                 # A compute-heavy core can have useful sub-percent savings
                 # below the first batch's noise. Confirm only its strongest
@@ -993,8 +980,19 @@ def configure_head_overlap(pipeline):
     signature = (props.name, props.major, props.minor, props.multi_processor_count, backend)
     peers = [None] * dist.get_world_size(group)
     dist.all_gather_object(peers, signature, group=group)
-    if any(peer != signature for peer in peers) or props.major != 9 or backend != "fa3_fwd_interface":
-        logger.info("Automatic Ulysses head overlap uses native attention on this GPU/backend")
+    # `auto` is only meaningful on the measured target: homogeneous SM90 ranks
+    # running the FA3 dense interface. Report the reason once instead of
+    # degrading silently; a missing decision log is otherwise indistinguishable
+    # from a policy that chose native.
+    reason = None
+    if any(peer != signature for peer in peers):
+        reason = "SP ranks report different GPU/backend signatures"
+    elif props.major != 9:
+        reason = f"compute capability {props.major}.{props.minor} is not SM90"
+    elif backend != "fa3_fwd_interface":
+        reason = f"dense attention backend is {backend!r}, not 'fa3_fwd_interface'"
+    if reason is not None:
+        logger.warning("ulysses_overlap_chunks=auto is unavailable (%s); keeping native Ulysses attention", reason)
         return
     policies = []
     for name in getattr(pipeline, "_dit_modules", ("transformer", "transformer_2")):
@@ -1009,10 +1007,10 @@ def configure_head_overlap(pipeline):
         ]
         if not enabled:
             continue
-        sample_group = (
-            dist.new_group(ranks=dist.get_process_group_ranks(group), backend="gloo", use_local_synchronization=True)
-            if HeadPolicy.requires_samples
-            else group
+        # Sampling reductions use a separate CPU group so a delayed report
+        # never stalls layout preparation on the tensor group.
+        sample_group = dist.new_group(
+            ranks=dist.get_process_group_ranks(group), backend="gloo", use_local_synchronization=True
         )
         policy = HeadPolicy(group, props.multi_processor_count, sample_group)
         decode_graphs = getattr(module, "_decode_graph_manager", None)
@@ -1028,7 +1026,4 @@ def configure_head_overlap(pipeline):
 
     pipeline._head_overlap_policies = tuple(policies)
     if policies:
-        logger.info(
-            "Ulysses head policy: %s; completed layout decisions are reused",
-            "real-layer trials" if HeadPolicy.requires_samples else "frozen attention-cost selection",
-        )
+        logger.info("Ulysses head policy: real-layer trials; completed layout decisions are reused")

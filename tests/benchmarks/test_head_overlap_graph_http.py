@@ -12,8 +12,8 @@ from benchmarks.diffusion.head_overlap import benchmark_graph_http as benchmark
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
 
 
-@pytest.mark.parametrize("mode", ["base", "chunk2", "chunk4", "auto", "common", "uniform2", "uniform4", "predicted"])
-def test_profile_only_installs_frozen_policy_for_explicit_experiments(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["base", "chunk2", "chunk4", "auto"])
+def test_mode_selects_overlap_chunks_without_frozen_worker(tmp_path, monkeypatch, mode):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("VLLM_OMNI_PACKED_QKV", "1")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
@@ -41,8 +41,6 @@ def test_profile_only_installs_frozen_policy_for_explicit_experiments(tmp_path, 
     )
     reference = tmp_path / "reference.txt"
     reference.write_text("data:application/octet-stream;base64,AA==")
-    profile = tmp_path / "profile.json"
-    profile.write_text("{}")
     output = tmp_path / "output"
     monkeypatch.setattr(
         sys,
@@ -59,8 +57,6 @@ def test_profile_only_installs_frozen_policy_for_explicit_experiments(tmp_path, 
             "graph",
             "--mode",
             mode,
-            "--cost-profile",
-            str(profile),
             "--output",
             str(output),
         ],
@@ -77,10 +73,8 @@ def test_profile_only_installs_frozen_policy_for_explicit_experiments(tmp_path, 
     monkeypatch.setattr(benchmark, "OmniServer", server)
     with pytest.raises(StopBeforeServerError):
         benchmark.main()
-    frozen = mode in benchmark.FROZEN_MODES
-    assert ("--worker-extension-cls" in captured) == frozen
+    assert "--worker-extension-cls" not in captured
     manifest = json.loads((output / f"graph-{mode}" / "manifest.json").read_text())
     assert manifest["mode"] == mode
-    expected_hash = hashlib.sha256(profile.read_bytes()).hexdigest() if frozen else None
-    assert manifest["cost_profile_sha256"] == expected_hash
+    assert "cost_profile_sha256" not in manifest
     assert captured[captured.index("--ulysses-overlap-chunks") + 1] == str(benchmark.MODES[mode])

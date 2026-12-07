@@ -276,7 +276,7 @@ def group_signature(prefix=4055):
 
 
 @pytest.mark.parametrize("disagreement", ["fallback", "schedule"])
-def test_frozen_decision_disagreement_never_prepares(monkeypatch, disagreement):
+def test_decision_disagreement_never_prepares(monkeypatch, disagreement):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier, Lock
 
@@ -285,7 +285,7 @@ def test_frozen_decision_disagreement_never_prepares(monkeypatch, disagreement):
     # Two simulated ranks serialize their real discovery proposals. A native
     # rejection and common-single acceptance must not agree just because both
     # cover the same heads; only one would enter the workspace rendezvous.
-    policies = [hp.HeadPolicy(None, 132, selector=lambda key: ()) for _ in range(2)]
+    policies = [hp.HeadPolicy(None, 132) for _ in range(2)]
     signature = group_signature()
     selected_states = (False, None) if disagreement == "fallback" else (None, None)
     for index, (policy, selected) in enumerate(zip(policies, selected_states, strict=True)):
@@ -294,8 +294,9 @@ def test_frozen_decision_disagreement_never_prepares(monkeypatch, disagreement):
         policy.discovered[signature] = hp.Trial(
             (16,) if disagreement == "fallback" else (4, 8, 4),
             signature=signature,
+            # Unequal candidate pools must disagree just like unequal widths.
+            alternatives=((5, 7, 4),) if disagreement == "schedule" and index == 1 else (),
             selected=selected,
-            concurrent=disagreement == "schedule" and index == 1,
         )
     proposals, prepared = [], []
     lock, ready = Lock(), Barrier(2)
@@ -888,18 +889,15 @@ def test_completed_component_cache_recycles_the_least_recently_used_entry(monkey
     assert policy.discovery == []  # New shapes can learn, instead of falling back forever.
 
 
-@pytest.mark.parametrize("request_scoped", [True, False])
-def test_cache_pressure_preserves_pending_trials_and_graph_policy_resources(monkeypatch, request_scoped):
+def test_cache_pressure_preserves_pending_trials_and_graph_policy_resources(monkeypatch):
     from vllm_omni.diffusion.attention.parallel.head_overlap import head_policy as hp
 
     monkeypatch.setattr(hp, "_MAX_LAYOUTS", 2)
     monkeypatch.setattr(hp.torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(hp, "kwargs_signature", lambda value: "new")
     policy = hp.HeadPolicy(None, 132)
-    policy.request_scoped = request_scoped
-    policy.layouts = {key: hp.Trial((16,), selected=None if request_scoped else False) for key in ("first", "second")}
-    if request_scoped:
-        policy.pending.update(policy.layouts)
+    policy.layouts = {key: hp.Trial((16,), selected=None) for key in ("first", "second")}
+    policy.pending.update(policy.layouts)
     policy.component_layouts = {key: (key,) for key in policy.layouts}
     policy.begin_request()
     policy.begin_component(None, (), {})

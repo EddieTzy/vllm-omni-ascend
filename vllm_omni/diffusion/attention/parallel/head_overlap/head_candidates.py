@@ -138,9 +138,16 @@ def eligible(kernel, metadata, distributed_rows):
     )
 
 
+# FA3's dense kernel processes 128 query rows per wave tile. Used only to rank
+# candidates; complete-core measurements decide the actual choice.
+_QUERY_TILE_ROWS = 128
+# Rank-local head ceiling stated by the benchmark README ("up to 32").
+_MAX_RANK_LOCAL_HEADS = 32
+
+
 def estimated_waves(widths, rows, sms):
     """SM90 candidate-generation estimate, not an observed kernel launch grid."""
-    tiles = math.ceil(rows / 128)
+    tiles = math.ceil(rows / _QUERY_TILE_ROWS)
     return sum(math.ceil(tiles * width / sms) for width in widths)
 
 
@@ -152,7 +159,7 @@ def candidates(heads, rows, sms):
     This bounds exploration without depending on particular model shapes.
     The wave estimate generates candidates; real complete-core costs decide.
     """
-    if heads < 2 or heads > 32 or estimated_waves((heads,), rows, sms) < 2:
+    if heads < 2 or heads > _MAX_RANK_LOCAL_HEADS or estimated_waves((heads,), rows, sms) < 2:
         return ()
     pairs = [(small, heads - small) for small in range(1, heads // 2 + 1)]
     waves = min(estimated_waves(parts, rows, sms) for parts in pairs)

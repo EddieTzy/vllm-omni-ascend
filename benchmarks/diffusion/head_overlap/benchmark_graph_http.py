@@ -25,12 +25,7 @@ MODES = {
     "chunk2": 2,
     "chunk4": 4,
     "auto": "auto",
-    "common": "auto",
-    "uniform2": "auto",
-    "uniform4": "auto",
-    "predicted": "auto",
 }
-FROZEN_MODES = {"common": "single", "uniform2": "uniform2", "uniform4": "uniform4", "predicted": "auto"}
 
 
 def dump(path, value):
@@ -118,7 +113,6 @@ def main():
     parser.add_argument("--mode", choices=MODES, required=True)
     parser.add_argument("--execution", choices=("graph", "eager"), required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--cost-profile", type=Path, help="Frozen attention-cost bundle for the experimental worker")
     parser.add_argument("--profile", action="store_true", help="Trace one extra request per shape after measurements")
     parser.add_argument(
         "--profile-sizes", nargs="+", help="Limit separate trace requests to these sizes (e.g. 1024x1024)"
@@ -137,14 +131,6 @@ def main():
     assert options["enable-diffusion-pipeline-profiler"] is False
     assert options["ulysses-a2a-backend"] == "copy_engine"
     options["ulysses-overlap-chunks"] = MODES[mode]
-    if mode in FROZEN_MODES and args.cost_profile is None:
-        parser.error("Frozen/common comparisons require --cost-profile")
-    if mode in FROZEN_MODES:
-        if not args.cost_profile.is_file():
-            parser.error("The frozen cost profile must already exist")
-        os.environ["HEAD_OVERLAP_CALIBRATION"] = str(args.cost_profile.resolve())
-        os.environ["HEAD_OVERLAP_EXPERIMENT"] = FROZEN_MODES[mode]
-        options["worker-extension-cls"] = "benchmarks.diffusion.head_overlap.frozen_worker.FrozenWorker"
     options["enforce-eager"] = execution == "eager"
     if execution == "graph":
         options["cuda-graph-persistent-decode"] = True
@@ -182,9 +168,6 @@ def main():
         argv=argv,
         visible_devices=os.environ["CUDA_VISIBLE_DEVICES"],
         reference_sha256=reference_sha256,
-        cost_profile_sha256=hashlib.sha256(args.cost_profile.read_bytes()).hexdigest()
-        if mode in FROZEN_MODES
-        else None,
         request_files=[str(path) for path in args.request],
         warmup=5,
         measured=10,

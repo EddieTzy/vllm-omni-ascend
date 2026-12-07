@@ -317,35 +317,7 @@ def test_auto_capture_uses_current_component_layout(monkeypatch):
             assert policy.discovery is None
 
 
-def test_auto_graph_resolves_real_samples_once_before_capture(monkeypatch):
-    from vllm_omni.diffusion.attention.parallel.head_overlap.graph import AdaptiveDenoiseGraph
-    from vllm_omni.diffusion.cuda_graph import GraphedForward
-
-    policy = SimpleNamespace(component_key="layout", generation=0)
-    policy.resolve_pending = Mock(side_effect=lambda: setattr(policy, "generation", 1))
-
-    class Pipeline:
-        transformer = SimpleNamespace(_ulysses_head_policy=policy)
-
-        def step(self, x):
-            return x + 1
-
-    pipeline = Pipeline()
-    module = Mock(side_effect=pipeline.step)
-    module._fn = pipeline.step
-    runner = AdaptiveDenoiseGraph(module, device="cuda")
-    replay = Mock(return_value=3)
-    monkeypatch.setattr(layer.current_omni_platform, "is_graph_capturing", lambda: False)
-    monkeypatch.setattr(GraphedForward, "__call__", replay)
-    assert [runner(x=2) for _ in range(2)] == [3, 3]
-    policy.resolve_pending.assert_not_called()
-    assert [runner(x=2) for _ in range(3)] == [3, 3, 3]
-    assert module.call_count == runner.eager_calls == 2
-    policy.resolve_pending.assert_called_once_with()
-    assert all(call.kwargs["variant"] == (None, 1) for call in replay.call_args_list)
-
-
-def test_request_scoped_trials_do_not_replay_an_old_decision(monkeypatch):
+def test_attached_policy_never_replays_an_old_denoise_graph(monkeypatch):
     from vllm_omni.diffusion.attention.parallel.head_overlap.graph import AdaptiveDenoiseGraph
     from vllm_omni.diffusion.cuda_graph import GraphedForward
 

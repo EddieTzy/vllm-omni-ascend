@@ -484,6 +484,10 @@ class CEOverlapUlysses:
         self.active_epoch = None
         if not torch.cuda.is_current_stream_capturing():
             self.epoch[0] = (self.epoch[0] + 1) & 0xFFFFFFFF
+            # Waits are GEQ, so epoch 0 is satisfied before any writer raises
+            # it. Skip the wrapped value instead of racing one request.
+            if self.epoch[0] == 0:
+                self.epoch[0] = 1
             self.active_epoch = self.epoch[0]
 
         # Publish READY: everything earlier on this stream (previous attention and output consumers) has finished.
