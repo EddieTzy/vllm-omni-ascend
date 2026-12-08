@@ -25,6 +25,7 @@ primary_code_paths:
   - vllm_omni/entrypoints/cli/**
   - vllm_omni/entrypoints/openai/**
   - vllm_omni/entrypoints/openpi/**
+  - vllm_omni/entrypoints/positronic/**
   - vllm_omni/entrypoints/client_request_state.py
   - vllm_omni/entrypoints/stage_utils.py
   - vllm_omni/entrypoints/utils.py
@@ -65,6 +66,7 @@ validation_paths:
   - tests/entrypoints/test_stream_finish_reason.py
   - tests/entrypoints/openai/**
   - tests/entrypoints/openai_api/**
+  - tests/entrypoints/positronic/**
   - tests/e2e/online_serving/**
 upstream_refs:
   - vllm.engine.protocol.EngineClient
@@ -284,3 +286,18 @@ stage lifecycle ownership in the parent composition root.
   import boundaries enforce it.
 - Obtain approval from a technical owner and an independent validation
   reviewer.
+
+## Robot transport boundary
+
+Robot transports share `ServingRealtimeRobotOpenPI`: `build_request` creates
+an engine request, `generate_result` returns the final structured policy output,
+and `close_sessions` releases worker state. `get_policy_model_config` resolves
+the model-owned configuration; adapters must not reach into engine internals to
+resolve it again. `await_policy` handles disconnects while policy work runs.
+OpenPI `infer` additionally extracts and validates actions against the declared
+shape contract. Control requests such as reservation and cleanup may have no
+actions, so `generate_result` does not apply OpenPI action extraction.
+
+Praxis deployments advertise a maximum/default horizon rather than an exact
+horizon because the first chunk is shorter. The shared action validator retains
+its exact-horizon semantics for policies that declare `action_horizon`.
