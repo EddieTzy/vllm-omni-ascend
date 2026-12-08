@@ -29,6 +29,15 @@ class DirectMmapAdapter(Protocol):
     ) -> DirectMmapTensorPolicy | None: ...
 
 
+def _restore_h3_fp32(
+    weight: torch.Tensor, *, transform: Callable[[torch.Tensor], torch.Tensor] | None = None
+) -> torch.Tensor:
+    """Apply ``transform`` and cast to FP32, as the ordinary loader does for single-file FP32 targets."""
+    if transform is not None:
+        weight = transform(weight)
+    return weight.float()
+
+
 class _MiniMaxH3DirectMmapAdapter:
     """TP1 runtime-layout contract already enforced by MiniMax-H3's loader."""
 
@@ -40,14 +49,12 @@ class _MiniMaxH3DirectMmapAdapter:
         runtime_name: str,
         target: torch.Tensor,
     ) -> DirectMmapTensorPolicy:
-        del target
         transform = None
+        model = getattr(self.pipeline, runtime_name.split(".", 1)[0], None)
+        single_file = not getattr(model, "_grouped_qkv_weights", True)
         suffix = ".qkv_proj.weight"
         if runtime_name.endswith(suffix):
-            from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
-                MiniMaxH3Attention,
-                _reorder_grouped_qkv_to_qkv,
-            )
+            from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3Attention
 
             attention_path = runtime_name[: -len(suffix)]
             attention = self.pipeline.get_submodule(attention_path)
@@ -56,12 +63,19 @@ class _MiniMaxH3DirectMmapAdapter:
                     f"MiniMax-H3 direct-mmap adapter expected attention at {attention_path!r}, "
                     f"got {type(attention).__name__}"
                 )
-            transform = partial(
-                _reorder_grouped_qkv_to_qkv,
-                num_query_groups=attention.total_num_heads,
-                heads_per_group=1,
-                head_dim=attention.head_dim,
-            )
+            if not single_file:
+                from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
+                    _reorder_grouped_qkv_to_qkv,
+                )
+
+                transform = partial(
+                    _reorder_grouped_qkv_to_qkv,
+                    num_query_groups=attention.total_num_heads,
+                    heads_per_group=1,
+                    head_dim=attention.head_dim,
+                )
+        if single_file and target.dtype == torch.float32:
+            transform = partial(_restore_h3_fp32, transform=transform)
         return DirectMmapTensorPolicy(
             allow_custom_loader=True,
             transform=transform,
