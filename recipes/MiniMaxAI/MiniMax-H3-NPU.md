@@ -726,39 +726,16 @@ and satisfy `0 < tile_min_overlap < tile_size`. Geometry can change decoded
 pixels and does not affect encoder tiling. A grid unsupported by cross-chunk
 scheduling stays on the native decode path.
 
-Current produced-media evidence uses the complete latent from T2VA with 20 DiT
-steps, seed 1101 and the prompt `Two red balloons float up past a brick building
-at dawn.` On source `b5cc9852776b8019988f0bf9ef672698ff18c1b7`, all decoder
-comparisons use the full `[1,24,87,30,54]` FP32 input and produce 294 frames at
-864×480. The matching historical generation is reused with its original source
-identity; current decoder outputs are new executions.
+The [final-head validation][h3-vae-final-validation] records the resident
+Video VAE timing and memory measurements, complete native/K2/K4 output
+checksums at matching geometry, and the PSNR and SSIM for the independent
+tile-size and overlap changes. It also links the per-rank records and generated
+videos. The resident experiment uses the complete latent from the 20-step
+T2VA case with seed 1101 and produces 294 frames at 864×480. The end-to-end T2VA
+comparison measures the full request separately.
 
-At matching 256/16 geometry on eight 910B4-1 NPUs with FP16 decoder autocast,
-active tile limits K=2 and K=4 match the native reference in complete FP32 raw
-bytes, RGB, all 18 chunk identities and all 136 tile input/output identities.
-Two independent precision captures per configuration match, including signed
-zero. This lossless claim is limited to the tested model, shape, dtype, P8
-topology and K values; it does not establish arbitrary K or other backends.
+Changing `tile_size` or `tile_min_overlap` can change decoded pixels. For
+packing at matching geometry, compare the complete pre-codec outputs with
+`benchmarks/diffusion/minimax_h3_vae_precision.py` to check byte equality.
 
-Changing `tile_size` or `tile_min_overlap` is lossy. With scheduling off,
-overlap 64→16 at tile 256 reduces resident Video VAE decode from 3.656545 to
-2.072179 seconds (43.329597%), with PSNR 48.053801 dB / SSIM 0.995137.
-Tile 256→192 at overlap 64 reduces it to 3.315529 seconds (9.326176%), with
-PSNR 39.897588 dB / SSIM 0.976664. Metrics use all 294 raw RGB frames; previews
-are separate lossy viewing copies below 10 MB. These are measured-window
-results, not universal quality acceptance, long-term or cross-shape stability.
-K=2/4 take 1.857106/1.869997 seconds in this window; a larger packing limit
-is not guaranteed faster. No cross-chunk stable speedup or E2E gain is claimed.
-
-The old modified-input 30-case and OPT fixture campaigns retain their original
-revisions and runtimes as engineering audits in Git history. They are not
-relabeled as complete T2VA20 produced-media evidence. Current one/two-card
-checks use the same complete input, with native fallback distinguished from
-active packing; they do not prove bit equality across topologies.
-
-See the [current precision and performance report](../../benchmarks/diffusion/minimax_h3_vae_native_groups.md)
-for the measured envelope, runtime, independent geometry results, full-input
-historical replacements, mathematical relation and downloadable reproduction.
-Compare complete saved pre-codec outputs with
-`benchmarks/diffusion/minimax_h3_vae_precision.py`; any differing raw byte fails
-the gate. Lossless media verification and lossy previews are recorded separately.
+[h3-vae-final-validation]: https://github.com/vllm-project/vllm-omni/pull/10256#validation-on-the-final-rebased-head

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-import torch_npu  # noqa: F401 -- register the NPU device backend
+import torch_npu  # noqa: F401
 
 from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
 from vllm_omni.diffusion.utils.chunked_video import quantize_chunk
