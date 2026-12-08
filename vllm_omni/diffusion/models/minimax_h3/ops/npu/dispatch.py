@@ -54,9 +54,7 @@ def _is_a3_device(device: torch.device) -> bool:
     return get_name is not None and get_name(device.index) in _A3_DEVICE_NAMES
 
 
-def scaled_residual(
-    x: torch.Tensor, branch: torch.Tensor, scale: torch.Tensor
-) -> torch.Tensor:
+def scaled_residual(x: torch.Tensor, branch: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Compute x + branch * scale, falling back without modifying any input."""
     provider = _provider
     if provider is not None and os.environ.get(_ENABLE_ENV) == "1":

@@ -13,7 +13,6 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
-
 try:
     import pytest
 except ImportError:
@@ -149,8 +148,10 @@ class TestA3Dispatch(unittest.TestCase):
     def test_device_allowlist(self):
         fake_torch = ModuleType("torch")
         for name, expected in [
-            ("Ascend910_9382", True), ("Ascend910_9391", True),
-            ("Ascend910B1", False), ("unknown", False),
+            ("Ascend910_9382", True),
+            ("Ascend910_9391", True),
+            ("Ascend910B1", False),
+            ("unknown", False),
         ]:
             fake_torch.npu = FakeNPU(name)
             with self.subTest(name=name), patch.dict(sys.modules, {"torch": fake_torch}):
