@@ -143,9 +143,10 @@ interaction require separate validation.
 
 Mini uses one 950DT. Pro uses four 950DT devices with tensor parallelism.
 Both Avatar and Editing use the released quantized weights. The A5 path uses
-INT8 GroupedMatmul with INT32 accumulation for the backbone and refiner
-projections. The Pro backbone decodes its packed W4A8 weights before the
-integer matrix product.
+`npu_quant_matmul` for INT8 dot products with INT32 accumulation. Mini and
+the shared refiners apply the checkpoint scales in A5-specific K-group tiles.
+The Pro backbone unpacks its W4A8 weights before the dense and routed expert
+projections.
 
 For Avatar Mini, start the service from the repository root:
 
