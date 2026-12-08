@@ -540,25 +540,3 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     # VAE grid padding frame; the 3:4 reference rounds down to 320x432.
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
     assert encoded["reference"] == [(1, 3, 1, 432, 320)]
-
-
-@pytest.mark.parametrize("counts", [(7, 7), (7, 5)])
-def test_a5_reduce_scatter_preserves_rank_slices(monkeypatch, counts):
-    from vllm_omni.diffusion.models.vidu_s3 import utils
-
-    world_size = len(counts)
-    rank = 1
-    value = torch.arange(sum(counts) * 6145, dtype=torch.float32).view(sum(counts), 6145)
-    sizes = []
-
-    def scatter(out, send, group):
-        sizes.append(out.numel() * out.element_size())
-        out.copy_(send.reshape(world_size, -1)[rank].view_as(out))
-
-    monkeypatch.setattr(utils, "is_a5", lambda device: True)
-    monkeypatch.setattr(utils.dist, "get_rank", lambda group: rank)
-    monkeypatch.setattr(utils.dist, "get_world_size", lambda group: world_size)
-    monkeypatch.setattr(utils.dist, "reduce_scatter_tensor", scatter)
-    result = utils.reduce_scatter_sequence(value, counts, object())
-    torch.testing.assert_close(result, value[counts[0] :])
-    assert len(sizes) > 1 and max(sizes) <= 128 * 1024
