@@ -29,6 +29,8 @@ from safetensors.torch import load_file
 from torch import nn
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from .ops.npu import scaled_residual
+
 MINIMAX_H3_IMAGE_VAE_RATIO = 16
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -240,8 +242,8 @@ class _TransformerBlock(nn.Module):
         self.scale2 = nn.Parameter(torch.zeros(dim))
 
     def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-        x = x + self.attn(_fp32_norm(self.norm1, x), rope) * self.scale1
-        return x + self.ff(_fp32_norm(self.norm2, x)) * self.scale2
+        x = scaled_residual(x, self.attn(_fp32_norm(self.norm1, x), rope), self.scale1)
+        return scaled_residual(x, self.ff(_fp32_norm(self.norm2, x)), self.scale2)
 
 
 class _ViT2dDecoder(nn.Module):

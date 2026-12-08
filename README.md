@@ -14,6 +14,18 @@ Easy, fast, and cheap omni-modality model serving for everyone
 
 ---
 
+## 本仓库：昇腾 A3 比赛开发
+
+源码基线：`eb8b991ff692c3c304472044ef18772c65bc7eee`（比赛镜像构建固定提交）。
+本仓库在该基线上增加了 MiniMax-H3-Image 的 A3 算子接入框架；
+**尚未内置优化 kernel，默认保留原实现回退，尚无 A3 性能验证结论。**
+
+- [算子目录、接入契约、开关、构建和测试说明](vllm_omni/diffusion/models/minimax_h3/ops/npu/README.md)
+- 实际接入点：图片 VAE `_TransformerBlock.forward()` 的两处 scaled residual。
+- 权重与算子源码分开放置；本仓库不存放模型权重。
+
+---
+
 *Latest News* 🔥
 
 - [2026/10] We released [0.32.0](https://github.com/vllm-project/vllm-omni/releases/tag/v0.32.0), aligned with vLLM 0.32.0, featuring optional Ray-based multi-node inference, session-aware full-duplex serving, server VAD for turn-based realtime requests, and expanded image, music, and speech generation with YuE2-3B, Qwen-Image-2.1, Kandinsky6, MOSS-Image, and TaoMate-H3. See the release notes for compatibility changes and installation instructions.
