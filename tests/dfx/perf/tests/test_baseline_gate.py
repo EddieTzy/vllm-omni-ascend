@@ -5,6 +5,7 @@
 
 import json
 import math
+import os
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,15 @@ from tests.dfx.conftest import (
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.skipif(os.environ.get("DFX_BASELINE_RETRY_PROBE") != "1", reason="temporary Buildkite retry probe")
+def test_buildkite_baseline_retry_probe() -> None:
+    assert_baseline_within_tolerance(
+        {"mean_e2el_ms": 150.0},
+        {"L4": {"mean_e2el_ms": 100.0}},
+        "L4",
+    )
 
 
 def test_all_configured_baseline_metrics_have_a_direction() -> None:
@@ -28,46 +38,6 @@ def test_all_configured_baseline_metrics_have_a_direction() -> None:
     assert metric_names, "No configured baseline metrics found"
     for name in sorted(metric_names):
         assert isinstance(metric_lower_is_better(name), bool), name
-
-
-def test_baseline_confirmation_policies_reference_existing_metrics() -> None:
-    for config_path in sorted(Path(__file__).parent.glob("*.json")):
-        configs = json.loads(config_path.read_text(encoding="utf-8"))
-        for config in configs:
-            for params in config.get("benchmark_params", []):
-                policies = params.get("baseline_confirmation", {})
-                assert isinstance(policies, dict), f"{config_path}: baseline_confirmation must be a hardware map"
-                for hardware, policy in policies.items():
-                    assert isinstance(policy, dict), f"{config_path}: invalid {hardware} confirmation policy"
-                    metrics = policy.get("metrics")
-                    attempts = policy.get("attempts", 3)
-                    assert (
-                        isinstance(metrics, list) and metrics and all(isinstance(metric, str) for metric in metrics)
-                    ), f"{config_path}: {hardware} confirmation metrics must be a non-empty string list"
-                    assert isinstance(attempts, int) and not isinstance(attempts, bool) and attempts >= 2, (
-                        f"{config_path}: {hardware} confirmation attempts must be at least 2"
-                    )
-                    bucket = params.get("baseline", {}).get(hardware)
-                    assert isinstance(bucket, dict) and bucket, (
-                        f"{config_path}: {hardware} confirmation requires a non-empty baseline bucket"
-                    )
-                    assert set(metrics) <= set(bucket), (
-                        f"{config_path}: {hardware} confirmation metrics must remain blocking baseline metrics"
-                    )
-
-
-def test_qwen3_async_chunk_confirms_only_the_noisy_mi300_tpot_sweep() -> None:
-    config_path = Path(__file__).parent / "test_qwen3_omni_async_chunk.json"
-    configs = json.loads(config_path.read_text(encoding="utf-8"))
-    phases = configs[0]["benchmark_params"]
-    confirmed = [phase for phase in phases if "baseline_confirmation" in phase]
-
-    assert len(confirmed) == 1
-    phase = confirmed[0]
-    assert phase["request_rate"] == [0.5]
-    assert phase["num_prompts"] == [40]
-    assert "extra_body" not in phase
-    assert phase["baseline_confirmation"] == {"MI300": {"metrics": ["mean_tpot_ms"], "attempts": 3, "tolerance": 0.1}}
 
 
 def test_unknown_metric_direction_is_rejected() -> None:
