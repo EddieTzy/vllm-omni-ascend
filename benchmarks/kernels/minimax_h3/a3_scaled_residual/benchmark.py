@@ -268,6 +268,7 @@ def run(args, report, repo, output):
     sys.path.insert(0, str(repo))
     import torch
     import torch_npu
+
     from vllm_omni.diffusion.models.minimax_h3.ops.npu import dispatch
     from vllm_omni.diffusion.models.minimax_h3.ops.npu import scaled_residual_triton as provider
 
