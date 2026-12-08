@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from collections.abc import Callable
 
 import torch
@@ -187,9 +188,26 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
 
         block_size = attn_metadata.extra.get("vsa_h3_tile_size", 64)
         sparsity = attn_metadata.extra.get("vsa_h3_sparsity")
+        if block_size == 128 and attn_metadata.extra.get("vsa_h3_ref_policy") != "p2_multi_region":
+            raise ValueError("FastH3 Omni tile 128 requires p2_multi_region routing")
+        if provider in ("vsa09", "bsa08", "bsa09", "dense"):
+            from mindiesd import fasth3_ref2va_attention
+
+            regions = tuple((span.start, span.latent_grid) for span in attn_metadata.video_layout.video_spans)
+            return fasth3_ref2va_attention(
+                query,
+                key,
+                value,
+                prefix_segments=prefix_segments,
+                video_regions=regions,
+                mode=provider,
+                scale=self.softmax_scale,
+                sparsity=sparsity,
+                reference_keep_rate=attn_metadata.extra.get("vsa_h3_ref_keep_rate"),
+                gate_compress=gate,
+            )
+
         if block_size == 128:
-            if attn_metadata.extra.get("vsa_h3_ref_policy") != "p2_multi_region":
-                raise ValueError("FastH3 Omni tile 128 requires p2_multi_region routing")
             regions = tuple((span.start, span.latent_grid) for span in attn_metadata.video_layout.video_spans)
             partition, sizes, non_pad, untile, prefix_blocks, spans = _get_h3_multiregion_tile_metadata(
                 prefix_segments, regions, query.device
@@ -277,6 +295,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         attn_metadata: AttentionMetadata | None = None,
         *,
         fallback: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, AttentionMetadata | None], torch.Tensor],
+        provider_override: str | None = None,
     ) -> torch.Tensor:
         requires_tile128 = attn_metadata is not None and attn_metadata.extra.get("vsa_h3_tile_size", 64) == 128
         requires_sparse = requires_tile128 or (
@@ -287,7 +306,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
                 raise ValueError("FastH3 requires complete packed video layout metadata")
             return fallback(query, key, value, attn_metadata)
 
-        provider = resolve_block_sparse_provider(
+        provider = provider_override or resolve_block_sparse_provider(
             self.provider,
             self.precision,
             query.device,
@@ -328,6 +347,19 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
             return self._fallback(
                 original_query, original_key, original_value, attn_metadata, f"VSA-H3 kernel failed: {exc}"
             )
+
+    def forward_npu(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        mode = os.environ.get("FASTH3_ASCEND_EXPERIMENT")
+        if not mode or attn_metadata is None or attn_metadata.extra.get("vsa_h3_tile_size") != 128:
+            return super().forward_npu(query, key, value, attn_metadata)
+        if mode not in ("vsa09", "bsa08", "bsa09", "dense"):
+            raise ValueError(f"Unknown FastH3 Ascend mode: {mode}")
+        return self._forward_h3_device(
+            query, key, value, attn_metadata, fallback=super().forward_npu, provider_override=mode,
+        )
 
     def forward_cuda(
         self,
