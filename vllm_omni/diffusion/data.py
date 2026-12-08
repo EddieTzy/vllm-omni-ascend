@@ -2313,11 +2313,16 @@ class DiffusionOutput:
             current_omni_platform.synchronize()
 
     def _wait_device_ready(self) -> None:
-        """Order consumer reads and keep storage alive on the consuming stream."""
+        """Order consumer reads and keep storage alive on the consuming stream.
+
+        With no ready event, ``_record_device_ready`` already synchronized
+        the device on the producer side, so no consumer-side ordering is
+        needed and ``record_stream`` is skipped.
+        """
         if self._ready_event is not None:
             self._ready_event.wait()
-        for tensor in self._ready_tensors:
-            tensor.record_stream(torch.accelerator.current_stream(tensor.device))
+            for tensor in self._ready_tensors:
+                tensor.record_stream(torch.accelerator.current_stream(tensor.device))
         self._ready_event = None
         self._ready_tensors = ()
 
