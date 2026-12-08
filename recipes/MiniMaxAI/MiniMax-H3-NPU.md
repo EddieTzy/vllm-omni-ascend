@@ -694,3 +694,48 @@ logs. A successful HTTP response alone does not prove the cache was used.
 - [Cache-DiT guide](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md)
 - [Supported models](../../docs/models/supported_models.md)
 - [Video API](../../docs/serving/videos_api.md)
+
+## Independent VAE optimization validation
+
+Cross-chunk scheduling is opt-in. It packs complete native tile groups across
+replicated decoder ranks while preserving group membership, member order and
+shape-sensitive projection call batches. With native stacking enabled, FFN w1,
+attention to_out and the final decoder proj_out retain their native groups.
+With native stacking disabled, QKV and FFN w2 also retain the original sample
+batch. A tile limit of four is a tile packing limit, independent of latent
+sample batch. Unsupported modes and plans that reduce neither wave count nor
+maximum rank tile load retain native execution. Enable it with `cross_chunk`
+in the existing `--additional-config` JSON; for example:
+
+```bash
+--additional-config '{"video_vae_decode":{"cross_chunk":true,"tile_batch_size":4,"tile_size":288,"tile_min_overlap":16}}'
+```
+
+`cross_chunk` is a boolean. Explicit `true` or `false` overrides
+`H3_VIDEO_DECODER_CROSS_CHUNK`; omission retains that environment fallback,
+which defaults to off. `tile_batch_size` is a positive integer and caps the
+scheduler's packed tiles per forward, subject to the native stacking limit.
+`1` disables per-forward batching. An unstacked K1 plan retains native execution
+if there are fewer tiles than ranks or if the maximum rank tile load does not
+improve. When the batch limit is omitted, the existing batch-size and batching
+environment controls still apply.
+The two geometry settings are in output pixels and apply to native Video VAE
+decode independently of cross-chunk scheduling. Omitted geometry uses the
+checkpoint values. The resolved pair must be divisible by the spatial VAE ratio
+and satisfy `0 < tile_min_overlap < tile_size`. Geometry can change decoded
+pixels and does not affect encoder tiling. A grid unsupported by cross-chunk
+scheduling stays on the native decode path.
+
+The [final-head validation][h3-vae-final-validation] records the resident
+Video VAE timing and memory measurements, complete native/K2/K4 output
+checksums at matching geometry, and the PSNR and SSIM for the independent
+tile-size and overlap changes. It also links the per-rank records and generated
+videos. The resident experiment uses the complete latent from the 20-step
+T2VA case with seed 1101 and produces 294 frames at 864×480. The end-to-end T2VA
+comparison measures the full request separately.
+
+Changing `tile_size` or `tile_min_overlap` can change decoded pixels. For
+packing at matching geometry, compare the complete pre-codec outputs with
+`benchmarks/diffusion/minimax_h3_vae_precision.py` to check byte equality.
+
+[h3-vae-final-validation]: https://github.com/vllm-project/vllm-omni/pull/10256#validation-on-the-final-rebased-head
