@@ -28,7 +28,7 @@ CPU / no-FA fallback.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -71,6 +71,9 @@ class StreamContext:
     # The document holds media rows only: the condition K/V of every layer
     # already sit in the cache's staged condition rows (``condition_views``).
     condition_staged: bool = False
+    # Called with the layer index before a staged-condition layer reads its
+    # condition rows, e.g. to wait for an asynchronous host-to-device restore.
+    before_condition_read: Callable[[int], None] | None = None
 
 
 _STREAM_CONTEXT: ContextVar[StreamContext | None] = ContextVar("taomate_h3_stream_context", default=None)
@@ -307,6 +310,8 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             q_media = q.index_select(0, media_rows)
             k_media = k.index_select(0, media_rows)
             v_media = v.index_select(0, media_rows)
+        if context.before_condition_read is not None:
+            context.before_condition_read(self.layer_index)
         keys, values = context.cache.assemble(self.layer_index, None, None, k_media, v_media)
         media_out = _dense_attention(q_media, keys, values, scale=scale, flash_attn_func=self._flash_attn_func)
         # Alignment-padding rows stay zero.
