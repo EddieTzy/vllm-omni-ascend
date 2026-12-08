@@ -21,7 +21,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.npu]
 def device():
     if not torch.npu.is_available():
         pytest.skip("An actual A3 NPU is required")
-    device = torch.device("npu", torch.npu.current_device())
+    requested = os.environ.get("A3_SCALED_RESIDUAL_TEST_DEVICE")
+    device = torch.device(requested) if requested else torch.device("npu", torch.npu.current_device())
+    torch.npu.set_device(device)
     if not _is_a3_device(device):
         pytest.skip("This operator targets A3 only")
     return device

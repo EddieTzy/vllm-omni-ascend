@@ -86,6 +86,19 @@ export VLLM_OMNI_H3_A3_OPS=0
 
 权重目录继续通过比赛要求的 `start.sh --model-dir ...` 传入。
 
+## 一键精度与性能测试
+
+测试入口与算子源码分开存放：
+[benchmarks/kernels/minimax_h3/a3_scaled_residual](../../../../../../benchmarks/kernels/minimax_h3/a3_scaled_residual/README.md)。
+从仓库根目录运行：
+
+```bash
+bash benchmarks/kernels/minimax_h3/a3_scaled_residual/run.sh --device npu:0
+```
+
+脚本先验证真实 A3 精度及 provider 命中，再做预热后的同步微基准；
+输出目录、计时口径及边界见测试说明。没有真实设备时不会生成通过或加速结论。
+
 ## 测试与验证边界
 
 无需 PyTorch 的控制流检查：
