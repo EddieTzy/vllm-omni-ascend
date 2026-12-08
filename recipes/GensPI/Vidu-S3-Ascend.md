@@ -148,6 +148,13 @@ the shared refiners apply the checkpoint scales in A5-specific K-group tiles.
 The Pro backbone unpacks its W4A8 weights before the dense and routed expert
 projections.
 
+To load a BF16 backbone, set `stages[0].model_config.backbone_precision` to
+`bf16` in a copy of the deployment YAML. Offline callers can pass the same
+field in `Omni(model_config=...)`. This selects `<variant>/backbone/bf16/`.
+The refiner defaults to the released INT8 checkpoint. Set
+`model_config.refiner_precision` to `bf16` only with a complete BF16 export
+in `refiner/<task>/bf16/`.
+
 For Avatar Mini, start the service from the repository root:
 
 ```bash

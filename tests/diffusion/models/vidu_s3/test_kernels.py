@@ -197,3 +197,28 @@ def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
     actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
     shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device))
     torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.008, atol=0.004)
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+def test_vidu_bf16_expert_projections(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedBF16Linear
+
+    generator = torch.Generator().manual_seed(17)
+    x = torch.randn(4, 128, generator=generator, dtype=torch.bfloat16)
+    weights = torch.randn(4, 128, 96, generator=generator, dtype=torch.bfloat16)
+    indices = torch.tensor([[2, 0], [0, 3], [3, 2], [2, 3]])
+    routing = dispatch(indices.to(device), len(weights))
+    module = GroupedBF16Linear(4, 128, 96).to(device)
+    with torch.no_grad():
+        module.weight.copy_(weights)
+        out = module(x.to(device), routing, gather=True)
+        routed = x.index_select(0, routing.token_indices.cpu().long())
+        torch.testing.assert_close(module(routed.to(device), routing), out, rtol=0, atol=0)
+    expected = torch.stack(
+        [
+            row.float() @ weights[expert].float()
+            for row, expert in zip(routed, routing.expert_indices.cpu(), strict=True)
+        ]
+    )
+    torch.testing.assert_close(out.cpu(), expected.bfloat16(), rtol=0.01, atol=0.063)
