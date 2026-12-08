@@ -1,10 +1,10 @@
-# Vidu S3 on Ascend 910B4
+# Vidu S3 on Ascend
 
 ## Summary
 
 [`GensPI/Vidu-S3`](https://modelscope.cn/models/GensPI/Vidu-S3) provides
 Avatar for audio-driven character video and Editing for reference-guided
-editing of a source video. The profiles below use four Ascend 910B4 devices
+editing of a source video. The offline profiles below use four Ascend 910B4 devices
 with 32 GiB each and run one offline request at a time through `Omni`.
 
 | Variants | Backbone | Parallelism | T5Gemma text encoder |
@@ -125,7 +125,7 @@ ffprobe -v error -count_frames \
 ffmpeg -v error -xerror -i editing.mp4 -f null -
 ```
 
-## Validated output
+## Validated 910B4 offline output
 
 The Mini and Pro smoke tests used real quantized checkpoints, the `384`
 backbone preset, and seed `42`. Each run produced a decodable MP4 with 25
@@ -138,3 +138,38 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
+
+## Streaming on Ascend 950DT (A5)
+
+Mini uses one 950DT. Pro uses four 950DT devices with tensor parallelism.
+Both Avatar and Editing use the released quantized weights. The A5 path uses
+INT8 GroupedMatmul with INT32 accumulation for the backbone and refiner
+projections. The Pro backbone decodes its packed W4A8 weights before the
+integer matrix product.
+
+For Avatar Mini, start the service from the repository root:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 vllm serve /path/to/Vidu-S3 --omni \
+  --deploy-config vllm_omni/deploy/vidu_s3_mini_realtime.yaml
+```
+
+For Avatar Pro, use the four-device deploy config and the HCCL AllGather
+mesh algorithm:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 HCCL_ALGO=allgather:mesh \
+  vllm serve /path/to/Vidu-S3 --omni \
+  --deploy-config vllm_omni/deploy/vidu_s3_pro_realtime.yaml
+```
+
+For Editing, copy the corresponding YAML and change
+`stages[0].model_config.model_variant` to `editing-mini` or `editing-pro`.
+The server needs FFmpeg on its executable search path to read the source video.
+Use the [WebSocket request format](Vidu-S3-RTX-5090.md#realtime-websocket)
+to supply the task's media and request a frame count.
+
+With CANN 9.3.0, PyTorch 2.10.0 and TorchNPU 2.10.0.post7, all four
+variants completed a 37-frame WebSocket request with seed 42 and backbone
+preset 512. Full decoding produced 768 × 1376 H.264 video with 48 kHz AAC
+for Avatar and 832 × 1248 H.264 video for Editing, both at 24 fps.
