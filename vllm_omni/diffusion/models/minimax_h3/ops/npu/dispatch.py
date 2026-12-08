@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Opt-in A3 dispatch for H3 image-VAE operators; no optimized kernel is bundled."""
+"""Opt-in A3 dispatch for H3 image-VAE operators with reference fallback."""
 
 from __future__ import annotations
 

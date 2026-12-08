@@ -1,121 +1,121 @@
-# MiniMax-H3-Image A3 算子开发
+# MiniMax-H3-Image A3 scaled residual
 
-这是基于比赛镜像源码提交 `eb8b991ff692c3c304472044ef18772c65bc7eee`
-新增的接入框架。当前**没有内置优化 kernel，也没有 A3 性能收益或精度验证结论**。
-默认以及没有注册 provider 时，图片 VAE 继续执行原来的 PyTorch 表达式。
+源码基线为比赛镜像提交 `eb8b991ff692c3c304472044ef18772c65bc7eee`。
+本目录包含一个**实验性 Triton-Ascend kernel**，计算 `x + branch * scale`，
+已注册到图片 VAE 的接入框架。默认关闭，原实现回退始终保留。
+**尚未在真实 A3 上编译或验证数值、完整图片质量和性能，不宣称加速收益。**
 
-## 目录和实际接入点
+## 目录与接入
 
 ```text
-vllm_omni/diffusion/models/minimax_h3/
-├── image_vae.py                # 图片 VAE 的 _TransformerBlock.forward 接入点
-└── ops/npu/
-    ├── __init__.py             # 对外入口；未来合格 provider 的导入/注册位置
-    ├── dispatch.py             # A3 检查、provider 契约、开关及原实现回退
-    └── README.md               # 本说明
-tests/diffusion/models/minimax_h3/test_a3_ops_dispatch.py
+ops/npu/
+├── __init__.py                  # 每个 worker 导入时注册 lazy provider
+├── dispatch.py                  # 总开关、A3 设备检查与原实现回退
+├── scaled_residual_triton.py    # 输入 guards、可选依赖检测及 kernel 启动
+├── _scaled_residual_kernel.py   # 逐元素 kernel
+└── README.md
 ```
 
-当前只接入图片 VAE Transformer block 中两处 scaled residual：
-`x + branch * scale`。attention、FFN、权重名称和模型结构保持原样。
-这不是视频 VAE 的 `ops/vae` dispatcher，也没有修改 DiT 或文本编码器。
+接入点是 `image_vae.py::_TransformerBlock.forward()` 的两处 residual。
+这是图片 VAE 路径，不是视频 VAE 的 `ops/vae`，也没有修改 DiT、文本编码器、
+权重名称或模型结构。模型权重仍放在独立目录，例如
+`/home/model_weights/MiniMax-H3-Image`；本目录只放源码。
 
-模型权重放在独立数据目录，例如 `/home/model_weights/MiniMax-H3-Image`；
-本目录放算子源码。输出图片、性能日志和编译缓存不要加入权重或源码仓库。
+provider 名称：`scaled-residual-triton-a3-experimental`。
+每个 spawned worker 会自动注册；不需要在父进程手动注册，也不要重复注册。
 
-## 默认执行与回退
+## 支持范围与回退
 
-执行条件依次为：
+仅当 `VLLM_OMNI_H3_A3_OPS=1` 且以下条件全部满足时启动 kernel：
 
-1. 已注册一个 `A3ScaledResidual` provider。
-2. 服务进程环境中 `VLLM_OMNI_H3_A3_OPS=1`（默认未开启）。
-3. 三个输入位于同一 NPU，设备名称是保守白名单中的
-   `Ascend910_9382` 或 `Ascend910_9391`。
-4. provider 的 `supports(x, branch, scale)` 明确接受输入。
-5. provider 的 `run(...)` 返回结果；返回 `None` 表示放弃优化。
+- 设备名称为保守白名单中的 `Ascend910_9382` 或 `Ascend910_9391`。
+- 三个输入在同一 NPU；`x` 和 `branch` 是同 shape 的连续 `[B,S,H]`；
+  `scale` 是连续的 `[H]`，沿最后一维广播。
+- 同 dtype 的 FP32 / FP16 / BF16，或 FP32 的 `x/scale` 加 FP16/BF16 的 `branch`。
+  其他混合 dtype 不支持。
+- 输入非空，元素总数小于 `2**31`；strided layout，物理 NPU format 为 ND（2），
+  没有 lazy conjugate/negative view。
+- 关闭梯度；不在 `torch.compile` 或 NPU graph capture 内。
+  缺少图捕获检测 API 时也回退。
+- 存在兼容的 torch_npu 和 Triton Ascend backend。
 
-任一条件不满足，执行原来的 `x + branch * scale`。
-设备名白名单只决定能否进入 provider，不表示该硬件已经验证过；
-未识别的设备保持回退，扩充白名单前先在真实设备验证。
+未启用、缺少可选运行时、设备或输入不支持时，计算原表达式
+`x + branch * scale`。provider 直接调用 `run()` 也会重新检查输入，
+不支持时返回 `None`。CPU / CUDA 不加载该 kernel。
 
-provider 不得修改三个输入，不得先写入再返回 `None`。
-必须保持先乘后加的 dtype、广播、操作顺序和中间舍入行为；
-数学等价的 FMA 不一定与原实现相同。必须检查 dtype、shape、stride、
-NPU storage format，以及 eager/编译/图捕获/梯度模式是否受支持。
-不支持梯度的实现应拒绝 `torch.is_grad_enabled()` 为真的调用。
+输入不会被覆盖，输出新分配。编译、kernel 或设备错误向上传播，
+不会吞掉错误再假装已安全回退；如需强制禁用，重启服务前设置开关为 0。
 
-**kernel 或设备异常会向上传播，不会通过广泛捕获异常静默回退。**
-异步设备错误或原地写入后不能安全地假装调用没有发生。
+## 数值与实现
 
-## 添加你的 kernel
+kernel 使用带尾部 mask 的 1024 元素块，按 `offset % H` 读取 scale，
+在目标 NPU 的 device context 下启动，不依赖当前默认设备。
 
-例如新增 `scaled_residual_triton.py`，提供：
+计算先提升到 FP32 做乘法，再按原乘法输出 dtype 显式舍入，之后执行加法，
+最后存储为 x 的 dtype。对于同 dtype FP16/BF16，这保留乘法的中间舍入；
+对于 FP32 scale 的混合精度，乘法保持 FP32。
+启动参数 `enable_fp_fusion=False` 禁止将乘加收缩为 FMA。
+这些是实现意图；是否与具体 CANN/Triton 版本逐元素一致，需要真实设备测试确认，
+特别是 subnormal、溢出、NaN/Inf 等边界。
 
-```python
-def supports(x, branch, scale) -> bool:
-    # 在此检查本 kernel 已验证的输入和执行模式；未验证的条件返回 False。
-    ...
+当前没有 autotune 或吞吐收益承诺。单次 kernel 替代原来的乘法和加法，
+是否降低完整图片生成耗时必须通过实测决定。
 
-def run(x, branch, scale):
-    # 调用自己的 kernel；返回新结果，不覆盖输入。
-    ...
-```
+## 安装和启用
 
-完成验证后，在本目录 `__init__.py` 的现有导入之后增加：
-
-```python
-from . import scaled_residual_triton
-
-register_scaled_residual(A3ScaledResidual(
-    name="scaled-residual-triton-a3",
-    supports=scaled_residual_triton.supports,
-    run=scaled_residual_triton.run,
-))
-```
-
-上面是未来实现的示例，当前文件并不存在。不要提前添加该导入。
-注册在每个 worker 导入时完成；不能只在启动服务的父进程注册。
-只允许一个 provider，重复注册会报错；不要在请求执行中动态更换 provider。
-仅设置环境变量不会加载一个不存在或未注册的 kernel。
-
-## 安装与编译
-
-在真实 A3 容器的本仓库源码根目录执行（不是要求在开发者本机下载）：
+在 A3 容器中的本仓库源码根目录执行，不要求在开发者本机拉取：
 
 ```bash
-# 前提：比赛容器已有匹配的 vLLM、vLLM-Ascend、PyTorch/torch_npu 等依赖。
+# 前提：已有与比赛镜像匹配的 vLLM / vLLM-Ascend / PyTorch / torch_npu。
 VLLM_OMNI_TARGET_DEVICE=npu python -m pip install -e . --no-build-isolation --no-deps
+export VLLM_OMNI_H3_A3_OPS=1
+# 然后启动服务；修改后重启所有 worker。
 ```
 
-- 调用已有 `torch_npu` 算子：使用该环境已有的二进制包。
-- Triton-Ascend：需要兼容的 Triton-Ascend；kernel 首次调用时 JIT 编译。
-- Ascend C/C++：本框架没有 CMake/自定义算子的编译安装链，需要为具体
-  kernel 单独提供构建、安装和加载步骤；上述 pip 命令不会替你编译它。
+原比赛镜像记录的 Triton-Ascend 包版本为 3.6.0。
+本实现按其编程模型编写，尚未在该二进制包上完成编译验证。
+kernel 第一次调用时 JIT 编译，计时前需预热；正式复现应固定镜像 digest
+及依赖，不要随意升级依赖。Ascend C/C++ 编译链不属于此实现。
 
-修改代码或开关后重启所有服务 worker。启用与禁用分别在启动服务前设置：
+禁用并恢复原路径：
 
 ```bash
-export VLLM_OMNI_H3_A3_OPS=1  # 仅对已注册且通过 guards 的 provider 有效
-export VLLM_OMNI_H3_A3_OPS=0  # 强制原实现；默认行为相同
+export VLLM_OMNI_H3_A3_OPS=0
+# 重启服务
 ```
 
-构建/安装和启用操作应由最终启动脚本完整复现；权重目录继续通过比赛要求的
-`start.sh --model-dir ...` 传入，不要将权重路径硬编码到算子中。
+权重目录继续通过比赛要求的 `start.sh --model-dir ...` 传入。
 
-## 验证
+## 测试与验证边界
+
+无需 PyTorch 的控制流检查：
 
 ```bash
 python tests/diffusion/models/minimax_h3/test_a3_ops_dispatch.py
-# 完整依赖环境中的现有图片模型回归：
-pytest tests/diffusion/models/minimax_h3/test_minimax_h3_image.py
+python tests/diffusion/models/minimax_h3/test_a3_scaled_residual_provider.py
 ```
 
-独立测试不导入整套模型依赖，覆盖开关、设备白名单、输入拒绝、无 provider、
-provider 放弃、重复注册、结果分派和异常传播。装有 PyTorch 时还检查真实
-CPU Tensor 在 FP32/FP16/BF16 下的逐元素回退及输入不变性；否则该项明确跳过。
-路由测试不等同于真实 A3 kernel 验证。
+这些测试只检查注册契约、输入 guards、回退和 launch 参数。
+dispatcher 中另有可选的真实 CPU Tensor 检查；没有 PyTorch 时明确跳过。
+**mock launch 成功不等于 kernel 编译、运行成功。**
 
-加入实际 kernel 后，还需新增代表性 shape、边界输入、原实现数值对照及输入
-不变性测试；在固定权重、提示词、seed、采样参数和硬件下，比较完整图片结果、
-官方 CLIPScore 和预热后的端到端耗时。记录镜像 digest、设备信息、依赖版本、
-源码提交、开关和 provider 名称；先确认命中 kernel，再声明性能收益。
+真实 A3 环境：
+
+```bash
+pytest -q tests/diffusion/models/minimax_h3/test_a3_scaled_residual_npu.py
+pytest -q tests/diffusion/models/minimax_h3/test_minimax_h3_image.py
+```
+
+A3 测试覆盖 dtype、混合精度、尾块、代表性 shape、中间舍入和特殊值、
+输入不变性及不支持路径的 autograd 回退。没有 A3 时明确跳过。
+测试要求支持条件成立，避免把原实现回退误当成 kernel 的正确性结果。
+
+通过后再运行固定权重、提示词、seed、采样参数的完整图片对照、官方 CLIPScore
+及预热后的端到端耗时。记录镜像 digest、硬件、依赖、提交、开关和 provider 名称。
+当前尚未执行真实 A3 测试、完整模型回归或性能评测。
+
+## 扩展
+
+新增 kernel 时，在 wrapper 的 `supports()` 中明确允许已验证的输入，
+不支持则拒绝；不要通过放宽设备/布局条件来掩盖验证缺口。
+若需要多个候选 kernel，先设计明确的选择规则；现有 registry 只允许一个 provider。

@@ -18,7 +18,7 @@ Easy, fast, and cheap omni-modality model serving for everyone
 
 源码基线：`eb8b991ff692c3c304472044ef18772c65bc7eee`（比赛镜像构建固定提交）。
 本仓库在该基线上增加了 MiniMax-H3-Image 的 A3 算子接入框架；
-**尚未内置优化 kernel，默认保留原实现回退，尚无 A3 性能验证结论。**
+**已接入实验性 Triton-Ascend scaled residual，默认关闭并保留原实现回退；尚未进行真实 A3 编译、精度或性能验证。**
 
 - [算子目录、接入契约、开关、构建和测试说明](vllm_omni/diffusion/models/minimax_h3/ops/npu/README.md)
 - 实际接入点：图片 VAE `_TransformerBlock.forward()` 的两处 scaled residual。
