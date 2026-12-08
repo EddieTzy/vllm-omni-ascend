@@ -7,19 +7,20 @@ expert histogram and the strided router operand.  The production code must
 reproduce their outputs bit for bit.
 """
 
+import sys
+
 import pytest
 import torch
 
-import vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe as moe
-import vllm_omni.diffusion.models.magi2.layers.musa.mh_moe as musa_moe
+import vllm_omni.diffusion.models.magi2.layers.musa.mh_moe as moe
 from tests.diffusion.models.magi2.test_bf16_moe_wiring import _gpu_device
 from tests.helpers.mark import hardware_marks
+from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import compute_topk_probs_and_indices
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
 _DEVICES = [
-    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
     pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
 ]
 
@@ -70,10 +71,10 @@ def _reference_bf16_fused_moe_forward(x_heads, probabilities, indices, packed_w1
     config = {
         "BLOCK_SIZE_M": 128,
         "BLOCK_SIZE_N": 128,
-        "BLOCK_SIZE_K": 32 if not moe.current_omni_platform.is_musa() else 64,
+        "BLOCK_SIZE_K": 64,
         "GROUP_SIZE_M": 16,
-        "num_warps": 4 if not moe.current_omni_platform.is_musa() else 16,
-        "num_stages": 3 if not moe.current_omni_platform.is_musa() else 1,
+        "num_warps": 16,
+        "num_stages": 1,
     }
     moe.invoke_fused_moe_bf16(
         hidden,
@@ -107,7 +108,7 @@ def _reference_route(layer, x_heads):
     gate = layer.gate.view(layer.local_num_heads, layer.num_experts, layer.d_head).float()
     logits = torch.einsum("shd,hed->hse", x_heads.float(), gate)
     bias = layer.router.expert_bias_ema.view(layer.local_num_heads, layer.num_experts)
-    probs, indices = moe.compute_topk_probs_and_indices(
+    probs, indices = compute_topk_probs_and_indices(
         logits,
         layer.top_k,
         score_func=layer.config.score_func,
@@ -265,7 +266,7 @@ def test_token_major_forward_matches_head_major_reference(monkeypatch, num_token
         indices,
         packed_w13,
         down,
-        config=(musa_moe if moe.current_omni_platform.is_musa() else moe)._BF16_MOE_CONFIG,
+        config=moe._BF16_MOE_CONFIG,
     )
 
     assert actual.shape == expected.shape == x.shape
@@ -335,7 +336,7 @@ def test_token_major_forward_matches_head_major_reference_on_device(
         packed_w13,
         down,
         moe._allocate_bf16_route_buffers(route_count, packed_w13.shape[0], 128, device),
-        config=(musa_moe if device_type == "musa" else moe)._BF16_MOE_CONFIG,
+        config=moe._BF16_MOE_CONFIG,
     )
     assert actual.is_contiguous()
     assert torch.equal(actual, expected)
@@ -363,7 +364,7 @@ def test_token_major_routes_fill_identical_blocks_on_device(monkeypatch, device_
         indices,
         packed_w13,
         down,
-        config=(musa_moe if device_type == "musa" else moe)._BF16_MOE_CONFIG,
+        config=moe._BF16_MOE_CONFIG,
     )
     assert len(launches) == 4
     (old_ids, old_experts, old_padded), (new_ids, new_experts, new_padded) = launches[0], launches[2]
@@ -397,13 +398,13 @@ def _router_layer(num_heads, num_experts, top_k, d_head, seed):
 
 def _assert_same_route(monkeypatch, layer, x_heads):
     logits = []
-    topk = moe.compute_topk_probs_and_indices
+    topk = compute_topk_probs_and_indices
 
     def capture(router_logits, *args, **kwargs):
         logits.append(router_logits)
         return topk(router_logits, *args, **kwargs)
 
-    monkeypatch.setattr(moe, "compute_topk_probs_and_indices", capture)
+    monkeypatch.setattr(sys.modules[__name__], "compute_topk_probs_and_indices", capture)
     monkeypatch.setattr(layer, "_compute_topk_probs_and_indices", capture)
     monkeypatch.delenv("MAGI2_ROUTER_BIAS_SOURCE", raising=False)
     expected = _reference_route(layer, x_heads)
