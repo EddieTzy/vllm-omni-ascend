@@ -53,6 +53,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionPrompt, OmniSamplingParams
 from vllm_omni.metrics import (
+    OmniPrometheusMetrics,
     count_audio_frames,
     count_image_pixels,
     count_tokens_from_outputs,
@@ -68,6 +69,7 @@ from vllm_omni.metrics.utils import (
 )
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.watermarking import WATERMARKER_REGISTRY, Watermarker
+from vllm_omni.watermarking.metrics import WatermarkStatus, count_finished_requests_watermark_status
 from vllm_omni.watermarking.utils import watermark_outputs
 
 if TYPE_CHECKING:
@@ -352,6 +354,12 @@ class StagePool:
         self._stage_payloads: dict[str, bytes] = {}
         # Tracks which requests should apply watermarking
         self._request_watermarking: dict[str, bool] = {}
+        # Requests with at least one output that failed watermarking, since we could also
+        # fail for some part of a sequence but not all of it, e.g., in audio streaming.
+        # If this happens, we should count the whole request as a failure.
+        self._watermark_failed_request_ids: set[str] = set()
+        # Requests with at least one output that actually had media watermarked
+        self._watermarked_request_ids: set[str] = set()
 
         # Distributed-mode stable IDs. Address mappings survive client removal
         # so reattaching the same address restores its previous slot.
@@ -924,6 +932,8 @@ class StagePool:
         self._affinity.pop(request_id, None)
         self._requested_replica_ids.pop(request_id, None)
         self._request_watermarking.pop(request_id, None)
+        self._watermark_failed_request_ids.discard(request_id)
+        self._watermarked_request_ids.discard(request_id)
         self._output_timestamps_by_request.pop(str(request_id), None)
         self._non_empty_first_output_timestamps_by_request.pop(str(request_id), None)
         self._audio_frames_by_request.pop(str(request_id), None)
@@ -1928,11 +1938,18 @@ class StagePool:
                 eco.pooling_output = flatten_payload(deserialize_additional_information(payload))
             eco.pooling_output_payload = None
 
+    def _active_request_ids(self, raw_outputs: OmniEngineCoreOutputs) -> set[str]:
+        """Get the requests in this batch that the output processor still holds."""
+        request_states = self.output_processor.request_states
+        return {eco.request_id for eco in raw_outputs.outputs if eco.request_id in request_states}
+
     async def process_llm_raw_outputs(
         self,
         replica_id: int,
         raw_outputs: OmniEngineCoreOutputs,
         iteration_stats: IterationStats | None = None,
+        *,
+        prom_metrics: OmniPrometheusMetrics | None = None,
     ) -> list[Any]:
         """Run the shared LLM output processor on one raw poll result."""
         raw_client = self.clients[replica_id]
@@ -1943,15 +1960,33 @@ class StagePool:
             # A payload can arrive after its request was cleaned up (e.g. aborted); don't keep it then.
             if eco.stage_payload is not None and self.get_bound_replica_id(eco.request_id) is not None:
                 self._stage_payloads[eco.request_id] = eco.stage_payload
+
         processor = self.output_processor
         watermark_failed_request_ids = await self._process_watermark_outputs(raw_outputs.outputs)
+        # NOTE: Careful about ordering here, we need to be careful to take this after
+        # processing watermarks since an abort could also land during it
+        active_request_ids = self._active_request_ids(raw_outputs)
         processed = processor.process_outputs(
             raw_outputs.outputs,
             raw_outputs.timestamp,
             iteration_stats,
             weight_version=raw_outputs.weight_version,
         )
+
         if self._watermarkers:
+            # Finalize watermarking metrics, now that we've updated finished requests
+            finished_request_ids = active_request_ids - processor.request_states.keys()
+            if self._strict_watermarking:
+                # If it's strict, we also need to count watermarked reqs as finished
+                finished_request_ids |= watermark_failed_request_ids & active_request_ids
+            count_finished_requests_watermark_status(
+                prom_metrics,
+                self._watermarkers.keys(),
+                self._request_watermarking,
+                finished_request_ids,
+                self._watermarked_request_ids,
+                self._watermark_failed_request_ids,
+            )
             self._discard_completed_llm_watermark_state(raw_outputs.outputs, processor.request_states)
         # Use the same wall-clock source as OrchestratorRequestState.stage_submit_ts.
         # EngineCoreOutputs.timestamp may use a different clock base, which would
@@ -2093,6 +2128,47 @@ class StagePool:
         ]
         self._discard_watermark_state(request_ids)
 
+    def init_watermark_metrics(self, prom_metrics: OmniPrometheusMetrics) -> None:
+        """Initialize every watermark status for the modalities this stage watermarks."""
+        for modality in self._watermarkers:
+            for status in WatermarkStatus:
+                prom_metrics.get_request_watermark_status_counter(modality, status.value)
+
+    def end_watermark_period(
+        self,
+        request_ids: Sequence[str],
+        prom_metrics: OmniPrometheusMetrics | None,
+        *,
+        count: bool,
+    ) -> None:
+        """Count the watermark status of running requests' output since the last call.
+        If count is set, update the applicable watermarking metrics.
+
+        This is only used for duplex requests currently.
+        """
+        if not self._watermarkers:
+            return
+        # Skip finished requests and strict watermark failures since these
+        # would already have been counted by process_llm_raw_outputs
+        running_request_ids = [
+            request_id
+            for request_id in request_ids
+            if request_id in self.output_processor.request_states
+            and not (self._strict_watermarking and request_id in self._watermark_failed_request_ids)
+        ]
+        if count:
+            count_finished_requests_watermark_status(
+                prom_metrics,
+                self._watermarkers.keys(),
+                self._request_watermarking,
+                running_request_ids,
+                self._watermarked_request_ids,
+                self._watermark_failed_request_ids,
+            )
+        # Discard all request IDs from watermark results after updating count (if needed)
+        self._watermarked_request_ids.difference_update(running_request_ids)
+        self._watermark_failed_request_ids.difference_update(running_request_ids)
+
     def _should_watermark(self, request_id: str) -> bool:
         """Indicates whether a given request should watermark or not."""
         if request_id in self._request_watermarking:
@@ -2115,7 +2191,15 @@ class StagePool:
             async with self._watermark_lock:
                 worker = asyncio.create_task(asyncio.to_thread(watermark_outputs, outputs, self._watermarkers))
                 try:
-                    watermark_failed_request_ids = await asyncio.shield(worker)
+                    results = await asyncio.shield(worker)
+                    watermark_failed_request_ids = results.failed_request_ids
+                    # Skip any requests released meanwhile
+                    self._watermarked_request_ids.update(
+                        results.watermarked_request_ids & self._request_watermarking.keys()
+                    )
+                    self._watermark_failed_request_ids.update(
+                        watermark_failed_request_ids & self._request_watermarking.keys()
+                    )
                 except asyncio.CancelledError:
                     await worker
                     raise
@@ -2126,10 +2210,21 @@ class StagePool:
         """Build the terminal error output for a request that failed strict watermarking."""
         return OmniRequestOutput.from_error(request_id, "Failed to watermark output")
 
-    async def process_diffusion_output(self, output: OmniRequestOutput) -> OmniRequestOutput:
+    async def process_diffusion_output(
+        self, output: OmniRequestOutput, *, prom_metrics: OmniPrometheusMetrics | None = None
+    ) -> OmniRequestOutput:
         """Watermark one diffusion output without blocking the event loop."""
         if await self._process_watermark_outputs([output]):
-            return self._watermark_error_output(output.request_id)
+            output = self._watermark_error_output(output.request_id)
+        if self._watermarkers and output.finished:
+            count_finished_requests_watermark_status(
+                prom_metrics,
+                self._watermarkers.keys(),
+                self._request_watermarking,
+                [output.request_id],
+                self._watermarked_request_ids,
+                self._watermark_failed_request_ids,
+            )
         return output
 
     def _discard_watermark_state(self, request_ids: list[str]) -> None:
