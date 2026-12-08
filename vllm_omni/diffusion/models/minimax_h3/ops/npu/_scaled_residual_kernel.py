@@ -7,8 +7,13 @@ from vllm.triton_utils import tl, triton
 
 @triton.jit
 def scaled_residual_kernel(
-    x_ptr, branch_ptr, scale_ptr, output_ptr,
-    elements, hidden_size, BLOCK_SIZE: tl.constexpr,
+    x_ptr,
+    branch_ptr,
+    scale_ptr,
+    output_ptr,
+    elements,
+    hidden_size,
+    BLOCK_SIZE: tl.constexpr,  # noqa: N803
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < elements

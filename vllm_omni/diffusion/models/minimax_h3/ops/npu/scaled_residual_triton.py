@@ -51,10 +51,7 @@ def supports(x: torch.Tensor, branch: torch.Tensor, scale: torch.Tensor) -> bool
         return False
     supported_dtypes = (torch.float16, torch.bfloat16, torch.float32)
     same_dtype = x.dtype == branch.dtype == scale.dtype and x.dtype in supported_dtypes
-    mixed_dtype = (
-        x.dtype == scale.dtype == torch.float32
-        and branch.dtype in (torch.float16, torch.bfloat16)
-    )
+    mixed_dtype = x.dtype == scale.dtype == torch.float32 and branch.dtype in (torch.float16, torch.bfloat16)
     if not (same_dtype or mixed_dtype):
         return False
     runtime = _runtime()
@@ -83,8 +80,13 @@ def run(x: torch.Tensor, branch: torch.Tensor, scale: torch.Tensor) -> torch.Ten
     with torch.npu.device(x.device):
         output = torch.empty_like(x)
         scaled_residual_kernel[((elements + block_size - 1) // block_size,)](
-            x, branch, scale, output,
-            elements, x.shape[-1], BLOCK_SIZE=block_size,
+            x,
+            branch,
+            scale,
+            output,
+            elements,
+            x.shape[-1],
+            BLOCK_SIZE=block_size,
             # Do not contract the FP32 product and sum into FMA.
             enable_fp_fusion=False,
         )

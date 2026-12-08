@@ -10,9 +10,9 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("torch_npu")
 
-from vllm_omni.diffusion.models.minimax_h3.ops.npu import scaled_residual
-from vllm_omni.diffusion.models.minimax_h3.ops.npu import scaled_residual_triton as provider
-from vllm_omni.diffusion.models.minimax_h3.ops.npu.dispatch import _is_a3_device
+from vllm_omni.diffusion.models.minimax_h3.ops.npu import scaled_residual  # noqa: E402
+from vllm_omni.diffusion.models.minimax_h3.ops.npu import scaled_residual_triton as provider  # noqa: E402
+from vllm_omni.diffusion.models.minimax_h3.ops.npu.dispatch import _is_a3_device  # noqa: E402
 
 pytestmark = [pytest.mark.core_model, pytest.mark.npu]
 
@@ -66,11 +66,11 @@ def test_rounding_boundary_and_special_values(device, dtype):
     with torch.no_grad():
         values = torch.tensor(
             [0.0, -0.0, 1.0009765625, -1.0009765625, 65504.0, 1e-7, float("inf"), float("nan")],
-            device=device, dtype=dtype,
+            device=device,
+            dtype=dtype,
         )
         branch = values.reshape(1, 1, -1)
-        scale = torch.tensor([1.0, -1.0, 1.0009765625, 1.0009765625, 2.0, 0.5, 0.0, 1.0],
-                             device=device, dtype=dtype)
+        scale = torch.tensor([1.0, -1.0, 1.0009765625, 1.0009765625, 2.0, 0.5, 0.0, 1.0], device=device, dtype=dtype)
         x = (-values).reshape(1, 1, -1).contiguous()
         assert provider.supports(x, branch, scale)
         expected = x + branch * scale

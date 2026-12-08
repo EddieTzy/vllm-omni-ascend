@@ -136,10 +136,15 @@ class TestA3Provider(unittest.TestCase):
 
     def test_invalid_inputs_decline_without_launch(self):
         variants = [
-            ("device", Device("cpu")), ("dtype", "float64"),
-            ("contiguous", False), ("layout", "sparse"),
-            ("format", 29), ("negative", True), ("conjugated", True),
-            ("shape", (1, 0, 257)), ("shape", (1, 3, 256)),
+            ("device", Device("cpu")),
+            ("dtype", "float64"),
+            ("contiguous", False),
+            ("layout", "sparse"),
+            ("format", 29),
+            ("negative", True),
+            ("conjugated", True),
+            ("shape", (1, 0, 257)),
+            ("shape", (1, 3, 256)),
             ("shape", (3, 257)),
         ]
         for attribute, value in variants:
@@ -181,6 +186,7 @@ class TestA3Provider(unittest.TestCase):
             def __getitem__(self, grid):
                 def launch(*args, **kwargs):
                     launches.append((grid, args, kwargs, npu.active))
+
                 return launch
 
         module = ModuleType("_a3_provider_tests._scaled_residual_kernel")
