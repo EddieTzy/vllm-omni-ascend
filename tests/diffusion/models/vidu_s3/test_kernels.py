@@ -8,18 +8,27 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
-_ASCEND = pytest.param("npu", marks=hardware_marks(res={"npu": "A2"}, num_cards=1))
+_ASCEND = [
+    pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
+    pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1)),
+]
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
-_shared_devices = pytest.mark.parametrize("device", [_ASCEND, _CUDA], indirect=True)
+_shared_devices = pytest.mark.parametrize("device", [*_ASCEND, _CUDA], indirect=True)
 
 
 @pytest.fixture
 def device(request: pytest.FixtureRequest) -> torch.device:
-    if request.param == "npu":
+    if request.param in ("a2", "a5"):
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
             pytest.skip("Requires an Ascend NPU")
-    elif torch.version.cuda is None or not torch.cuda.is_available():
+        from vllm_omni.platforms.npu import is_a5
+
+        device = torch.device("npu", 0)
+        if is_a5(device) != (request.param == "a5"):
+            pytest.skip(f"Requires {request.param.upper()} hardware")
+        return device
+    if torch.version.cuda is None or not torch.cuda.is_available():
         pytest.skip("Requires NVIDIA CUDA")
     return torch.device(request.param, 0)
 
@@ -57,7 +66,7 @@ def test_vidu_attention_noncausal(device: torch.device) -> None:
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_int8_rounds_values_next_to_half_integer(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
 
@@ -71,7 +80,7 @@ def test_vidu_int8_rounds_values_next_to_half_integer(device: torch.device) -> N
     torch.testing.assert_close(output.cpu(), torch.zeros_like(output, device="cpu"), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_int8_saturates_large_finite_activations(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
 
@@ -141,7 +150,7 @@ def _pro_reference(x: torch.Tensor, weight: torch.Tensor, channel: torch.Tensor,
 
 
 @pytest.mark.parametrize(("width", "columns"), [(128, 128), (153, 29)])
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import w4a8_linear
 
@@ -155,7 +164,7 @@ def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) ->
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("device", [_ASCEND], indirect=True)
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
 def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch, grouped_w4a8_linear
     from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum

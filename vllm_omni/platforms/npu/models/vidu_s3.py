@@ -6,6 +6,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from vllm_omni.platforms.npu import is_a5
+
 
 def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
     """Round using a split-scale residual at the last finite INT8 boundary."""
@@ -14,6 +16,45 @@ def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
     residual = values - midpoint * scale_hi
     residual.sub_(midpoint * (scales - scale_hi)).div_(scales)
     return midpoint.add_(residual).round_().clamp_(-127, 127).to(torch.int8)
+
+
+def _a5_grouped_dots(left: Tensor, weight: Tensor) -> Tensor:
+    """Compute INT32 dots for corresponding [M,K] and [N,K] matrices."""
+    import torch_npu
+
+    rows, k = left.shape[-2:]
+    n = weight.shape[-2]
+    right = weight.reshape(-1, n, k).transpose(1, 2).contiguous()
+    sizes = torch.full((right.shape[0],), rows, dtype=torch.int64, device=left.device)
+    dots = torch_npu.npu_grouped_matmul(
+        [left.contiguous().view(-1, k)],
+        [right],
+        group_list=sizes,
+        group_list_type=1,
+        group_type=0,
+        split_item=3,
+        output_dtype=torch.int32,
+    )[0]
+    return dots.view(*left.shape[:-1], n)
+
+
+def _a5_groupwise_int8(
+    quantized: Tensor, activation_scale: Tensor, weight: Tensor, weight_scale: Tensor, result: Tensor
+) -> None:
+    m, n = result.shape
+    groups = weight.shape[1]
+    # Bound INT32 partials to 512 MiB (or a single large projection) and
+    # apply FP32 scales in the same 64 MiB reduction tiles as the A5 baseline.
+    max_groups = min(groups, 1024, max(1, (128 << 20) // (m * n)))
+    reduce_step = min(max_groups, max(1, (16 << 20) // (m * n)))
+    batch = groups if groups == max_groups else (max_groups // reduce_step) * reduce_step
+    for first in range(0, groups, batch):
+        end = min(first + batch, groups)
+        dots = _a5_grouped_dots(quantized[:, first:end].transpose(0, 1), weight[:, first:end].transpose(0, 1))
+        for start in range(first, end, reduce_step):
+            stop = min(start + reduce_step, end)
+            scales = activation_scale[:, start:stop].T.unsqueeze(-1) * weight_scale[:, start:stop].T.unsqueeze(1)
+            result.add_((dots[start - first : stop - first].float() * scales).sum(0))
 
 
 def groupwise_int8_linear(
@@ -39,6 +80,9 @@ def groupwise_int8_linear(
     del rows
 
     result = torch.zeros((m, n), dtype=torch.float32, device=flat.device)
+    if is_a5(flat.device):
+        _a5_groupwise_int8(quantized, activation_scale, grouped_weights, weight_scale, result)
+        return result.to(flat.dtype)
     group_tile = min(8, groups)
     row_tile = max(16, min(m, (4 << 20) // (group_tile * n)))
     unit_scale = torch.ones(n, dtype=torch.float32, device=flat.device)
@@ -139,8 +183,11 @@ def w4a8_linear(
     if padded_k != flat.shape[-1]:
         quantized = F.pad(quantized, (0, padded_k - flat.shape[-1]))
 
-    unit_scale = torch.ones(weight.shape[-2], dtype=torch.float32, device=flat.device)
-    dot = torch_npu.npu_quant_matmul(quantized, unpacked.transpose(-1, -2), unit_scale, output_dtype=torch.int32)
+    if is_a5(flat.device):
+        dot = _a5_grouped_dots(quantized, unpacked)
+    else:
+        unit_scale = torch.ones(weight.shape[-2], dtype=torch.float32, device=flat.device)
+        dot = torch_npu.npu_quant_matmul(quantized, unpacked.transpose(-1, -2), unit_scale, output_dtype=torch.int32)
     return dot.float().mul_(row_scale).mul_(channel_scale.unsqueeze(-2)).to(flat.dtype)
 
 

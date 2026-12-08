@@ -13,6 +13,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
+from vllm_omni.platforms import current_omni_platform
 
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO, ViduS3PagedHistory
@@ -190,7 +191,7 @@ class ViduS3DenseBackbone(nn.Module):
         self.reset()
 
     @torch.inference_mode()
-    @torch.autocast("cuda", enabled=False)
+    @torch.autocast(current_omni_platform.device_type, enabled=False)
     def infer(
         self,
         request: ViduS3AvatarBackboneRequest | ViduS3EditingBackboneRequest,

@@ -29,6 +29,8 @@ import torch.distributed as dist
 from PIL import Image, ImageDraw, ImageFont
 from torch import Tensor
 
+from vllm_omni.platforms.npu import is_a5
+
 # ===========================================================================
 # Collectives
 # ===========================================================================
@@ -63,13 +65,28 @@ def gather_sequence(value: Tensor, counts: Sequence[int], group: dist.ProcessGro
     return torch.cat([gathered[rank * width : rank * width + count] for rank, count in enumerate(counts)])
 
 
+def _reduce_scatter(output: Tensor, value: Tensor, group: dist.ProcessGroup) -> None:
+    # A5 TP4 requires bounded ReduceScatter transfers. Slice all ranks at
+    # the same offset so HCCL still sees a rank-major send buffer.
+    block = (128 * 1024) // output.element_size()
+    if output.numel() <= block or not is_a5(output.device):
+        dist.reduce_scatter_tensor(output, value, group=group)
+        return
+    shards = value.reshape(dist.get_world_size(group), output.numel())
+    flat = output.view(-1)
+    for start in range(0, flat.numel(), block):
+        stop = min(start + block, flat.numel())
+        send = shards[:, start:stop].contiguous().view(-1)
+        dist.reduce_scatter_tensor(flat[start:stop], send, group=group)
+
+
 def reduce_scatter_sequence(value: Tensor, counts: Sequence[int], group: dist.ProcessGroup | None) -> Tensor:
     if group is None or sum(counts) == 0:
         return value
     width = max(counts)
     if min(counts) == width:
         output = value.new_empty((width, *value.shape[1:]))
-        dist.reduce_scatter_tensor(output, value.contiguous(), group=group)
+        _reduce_scatter(output, value.contiguous(), group)
         return output
     padded = value.new_zeros((len(counts), width, *value.shape[1:]))
     start = 0
@@ -77,7 +94,7 @@ def reduce_scatter_sequence(value: Tensor, counts: Sequence[int], group: dist.Pr
         padded[rank, :count] = value[start : start + count]
         start += count
     output = value.new_empty((width, *value.shape[1:]))
-    dist.reduce_scatter_tensor(output, padded.flatten(0, 1).contiguous(), group=group)
+    _reduce_scatter(output, padded.flatten(0, 1).contiguous(), group)
     return output[: counts[dist.get_rank(group)]]
 
 
