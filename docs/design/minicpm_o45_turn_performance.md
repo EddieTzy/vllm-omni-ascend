@@ -3,8 +3,8 @@
 The default `minicpmo_4_5.yaml` uses the native runner for all three stages.
 CUDA selects FlashAttention for the Talker. All
 three duplex stages keep `async_chunk: true`. CUDA turn serving sends the
-completed Thinker payload to the Talker. Turn profiles inherit Thinker ngram
-speculation and disabled prefix caching. XPU and MUSA remain unqualified. The Thinker can restore cached outputs when an
+completed Thinker payload to the Talker. The MiniCPM-o CUDA turn profile combines Thinker ngram
+speculation with native KV prefix caching. XPU and MUSA remain unqualified. The Thinker can restore cached outputs when an
 overlay disables speculation and enables caching. MRv2 restores `latent`,
 `latent_input_ids` and `latent_positions` together. Duplex profiles keep
 caching disabled for their mutable KV window.
@@ -671,7 +671,24 @@ and the CFM setup-cache capacity are unchanged.
 The measured CUDA Seed-TTS configuration used Thinker ngram speculation, 16-frame
 Talker K-step, two Code2Wav replicas on one GPU, grouped reference setup of
 four, HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
-The turn and H200 deployments explicitly select four Code2Wav replicas.
+
+The vocoder stage selects its replica policy through `additional_config.vocoder_replica_route`.
+Omitting the policy keeps normal routing. The two-card NPU profile uses
+`adaptive_secondary` for asymmetric capacity. The shared CUDA profile uses
+`reference` for eligible local stateless requests. The legacy
+`minicpmo_vocoder_replica_route` is read only when the new key is absent.
+
+The CUDA turn profile keeps four Code2Wav replicas. It prefers the worker
+that last received the same reference waveform when that worker has at
+most two more outstanding requests than the least loaded worker. The
+digest only affects placement. Each worker still validates its own cache.
+
+CUDA MRv2 advances one codec frame per attention query. Turn inherits the
+25-frame Talker step from the shared CUDA profile. The audio chunk size and
+CFM step count are unchanged. NPU retains its 16-frame Talker step.
+Realtime-Venus inherits the CUDA step size. Sage-Interaction keeps K16 and
+prefix caching disabled after repeated speech in a K25 quality screen.
+The H200 profile selects four Code2Wav replicas.
 The shared duplex deployment admits 16 live sessions and uses two replicas
 to reduce replicated weights, graphs and runtime allocations. This capacity split is not a hardware qualification or a
 guarantee of the same throughput on different GPUs. Connector tuning is scoped

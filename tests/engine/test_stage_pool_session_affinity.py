@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+import torch
 
 from vllm_omni.distributed.omni_coordinator import ReplicaInfo, ReplicaList, ReplicaStatus
 from vllm_omni.engine.stage_pool import StagePool, session_id_of, session_reset_requested
@@ -43,7 +44,7 @@ def _pool(mocker, replicas: int = 2) -> StagePool:
     ],
 )
 def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, secondary, tuned, expected):
-    options: dict[str, object] = {"minicpmo_vocoder_replica_route": "adaptive_secondary"}
+    options: dict[str, object] = {"vocoder_replica_route": "adaptive_secondary"}
     if tuned:
         options.update(minicpmo_vocoder_primary_weight=1.8, minicpmo_vocoder_secondary_limit=22)
     config = mocker.Mock(
@@ -60,6 +61,17 @@ def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, s
         assert pool.select_code2wav_replica("active-0") == 0
     else:
         assert [pool.select_code2wav_replica(str(i)) for i in range(3)] == [0, 0, 1]
+
+
+def test_vocoder_route_legacy_fallback_and_explicit_override(mocker):
+    options = {"minicpmo_vocoder_replica_route": "adaptive_secondary"}
+    config = mocker.Mock(model_config=mocker.Mock(async_chunk=True), additional_config=options)
+    pool = StagePool(2, [_Replica(), _Replica()], stage_vllm_config=config)
+    assert pool.select_code2wav_replica("legacy") == 0
+    options["vocoder_replica_route"] = "reference"
+    pool = StagePool(2, [_Replica(), _Replica()], stage_vllm_config=config)
+    assert pool.route_by_reference
+    assert pool.select_code2wav_replica("override") is None
 
 
 def test_talker_even_split_preserves_request_affinity(mocker):
@@ -480,5 +492,20 @@ def test_distributed_session_lookup_refuses_an_attached_but_down_holder(mocker):
     with pytest.raises(StageUnavailableError, match="cannot be served from its history"):
         pool.session_replica_id("s1", allow_cold=False)
 
+    assert pool.select_reference_replica("new", torch.zeros(1)) is None
     assert pool.session_replica_id("s1", allow_cold=True) is None
     assert pool.is_session_stale("s1") is True
+
+
+def test_reference_route_respects_load_and_explicit_placement(mocker):
+    pool = _pool(mocker)
+    ref = torch.arange(12, dtype=torch.float32)
+    assert pool.select_reference_replica("first", ref) == 0
+    pool.bind_requested_replica("first", 0)
+    assert pool.select_reference_replica("repeat", ref.clone()) == 0
+    assert pool.select_reference_replica("different", ref + 1) == 1
+    pool.reserve_requested_replica("reserved", 0)
+    pool.bind_requested_replica("another", 0)
+    assert pool.select_reference_replica("spill", ref) == 1
+    assert pool.select_reference_replica("reserved", ref) is None
+    assert pool.select_reference_replica("first", ref) is None
