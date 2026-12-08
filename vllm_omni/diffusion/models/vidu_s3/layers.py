@@ -12,6 +12,15 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 
+def vidu_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
+    """Unmasked, noncausal attention on [batch, head, token, channel] tensors."""
+    if query.device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        return vidu_s3.fused_attention_bnsd(query, key, value)
+    return F.scaled_dot_product_attention(query, key, value)
+
+
 class ViduS3BackboneBlock(nn.Module):
     def forward(self, operation, *args, **kwargs):
         return operation(*args, **kwargs)
